@@ -29,7 +29,7 @@ logging.basicConfig(
 logger = logging.getLogger("stripchat_bot")
 
 # --- Konfiguratsiya ---
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9086282120:AAE4RwKPbRPibSFMEWJ2nZhEUC4qZt3vgyY").strip()
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment o'zgaruvchisi topilmadi.")
 
