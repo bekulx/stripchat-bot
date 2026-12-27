@@ -31,12 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger("vip_referral_bot")
 
 # --- Konfiguratsiya ---
-BOT_TOKEN = os.getenv(
-    "BOT_TOKEN",
-    "9086282120:AAF8UPJOmQOncLx6U2twlw-AzRr2ssYbkfk",
-).strip()
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN topilmadi.")
+BOT_TOKEN = "9086282120:AAFoalsgs30hRmhAreeMs-HVFEKVzzKV9dM"
 
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/bot").strip()
 if not WEBHOOK_PATH.startswith("/"):
@@ -620,4 +615,7 @@ async def on_balance(message: Message) -> None:
     touch_user(user.id, user.full_name, user.username)
     rec = get_user_record(user.id)
     balance = int(rec["balance"]) if rec else 0
-    
+    vip_dt = parse_dt(rec["vip_until"]) if rec else None
+    now = utc_now_dt()
+
+    if vip_dt and vip_dt > now:
