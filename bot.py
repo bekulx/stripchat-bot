@@ -33,7 +33,7 @@ logger = logging.getLogger("vip_referral_bot")
 # --- Konfiguratsiya ---
 BOT_TOKEN = os.getenv(
     "BOT_TOKEN",
-    "9086282120:AAE4RwKPbRPibSFMEWJ2nZhEUC4qZt3vgyY",
+    "9086282120:AAF8UPJOmQOncLx6U2twlw-AzRr2ssYbkfk",
 ).strip()
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN topilmadi.")
