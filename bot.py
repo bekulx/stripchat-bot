@@ -33,7 +33,7 @@ BOT_TOKEN = os.getenv(
     "BOT_TOKEN",
     "9086282120:AAG_qNkz5K__3iGAnj66Sshebfyu82E79AA",
 ).strip()
-WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
+
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/stripchat").strip()
 if not WEBHOOK_PATH.startswith("/"):
     WEBHOOK_PATH = "/" + WEBHOOK_PATH
@@ -281,6 +281,22 @@ def format_stats_report() -> str:
     )
 
 
+def resolve_webhook_url() -> str:
+    raw = (
+        os.getenv("WEBHOOK_BASE_URL")
+        or os.getenv("RENDER_EXTERNAL_URL")
+        or os.getenv("WEBHOOK_URL")
+        or "https://stripchat-bot.onrender.com"
+    ).strip().rstrip("/")
+
+    if not raw.startswith("https://"):
+        raw = "https://stripchat-bot.onrender.com"
+
+    if raw.endswith(WEBHOOK_PATH):
+        return raw
+    return f"{raw}{WEBHOOK_PATH}"
+
+
 # --- Dispatcher ---
 dp = Dispatcher(storage=MemoryStorage())
 
@@ -491,11 +507,9 @@ async def on_promo_payload(message: Message, state: FSMContext) -> None:
 # --- Render Webhook Lifecycle ---
 async def on_startup(bot: Bot) -> None:
     setup_storage()
-    if not WEBHOOK_BASE_URL.startswith("https://"):
-        raise RuntimeError("WEBHOOK_BASE_URL https:// bilan boshlanishi shart.")
-    url = f"{WEBHOOK_BASE_URL}{WEBHOOK_PATH}"
-    await bot.set_webhook(url=url, drop_pending_updates=True)
-    logger.info("Webhook faol: %s", url)
+    webhook_url = resolve_webhook_url()
+    await bot.set_webhook(url=webhook_url, drop_pending_updates=True)
+    logger.info("Webhook faol: %s", webhook_url)
 
 
 async def on_shutdown(bot: Bot) -> None:
