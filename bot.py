@@ -17,7 +17,7 @@ from aiogram.types import (
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
-BOT_TOKEN = "9086282120:AAG43idcSw2gCDsAii6Im-diqEWdPPKxPUQ"
+BOT_TOKEN = "9086282120:AAG_qNkz5K__3iGAnj66Sshebfyu82E79AA"
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_URL", "").strip()
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/stripchat").strip()
 BANNER_URL = os.getenv("BANNER_URL", "").strip()
