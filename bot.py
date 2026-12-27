@@ -31,7 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger("vip_referral_bot")
 
 # --- Konfiguratsiya ---
-BOT_TOKEN = "9086282120:AAGd1bBdI92IcGTqPz0U4fhsOw3NHV7_SU8"
+BOT_TOKEN = "9086282120:AAFoalsgs30hRmhAreeMs-HVFEKVzzKV9dM"
 
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/bot").strip()
 if not WEBHOOK_PATH.startswith("/"):
@@ -515,7 +515,8 @@ async def check_channel_member(bot: Bot, uid: int) -> bool:
             ChatMemberStatus.ADMINISTRATOR,
             ChatMemberStatus.MEMBER,
         }
-    except Exception:
+    except Exception as exc:
+        logger.warning("Majburiy obuna tekshiruvida xato (%s, uid=%s): %s", REQUIRED_CHANNEL, uid, exc)
         return False
 
 
@@ -614,7 +615,4 @@ async def on_balance(message: Message) -> None:
     if not user:
         return
     touch_user(user.id, user.full_name, user.username)
-    rec = get_user_record(user.id)
-    balance = int(rec["balance"]) if rec else 0
-    vip_dt = parse_dt(rec["vip_until"]) if rec else None
-    
+    rec = get_user_record(user.id
