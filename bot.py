@@ -619,3 +619,12 @@ async def on_balance(message: Message) -> None:
     now = utc_now_dt()
 
     if vip_dt and vip_dt > now:
+        vip_status = f"Faol (gacha: <code>{fmt_dt(vip_dt)}</code>)"
+    else:
+        vip_status = "Faol emas"
+
+    await message.answer(
+        f"💰 <b>Balans:</b> <b>{balance:,} so'm</b>\n"
+        f"💎 <b>1 oylik obuna:</b> <b>{SUB_PRICE:,} so'm</b>\n"
+        f"📌 <b>VIP holati:</b> {vip_status}"
+    )
