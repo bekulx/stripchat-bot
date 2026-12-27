@@ -31,7 +31,7 @@ logger = logging.getLogger("stripchat_bot")
 # --- Konfiguratsiya ---
 BOT_TOKEN = os.getenv(
     "BOT_TOKEN",
-    "9086282120:AAG_qNkz5K__3iGAnj66Sshebfyu82E79AA",
+    "9086282120:AAEccFlFDI-j8S9MRJevv_EIXdGmBDAEb6s",
 ).strip()
 
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/stripchat").strip()
