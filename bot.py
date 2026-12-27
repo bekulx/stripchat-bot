@@ -42,6 +42,7 @@ PORT = int(os.getenv("PORT", "8080"))
 
 BANNER_URL = os.getenv("BANNER_URL", "").strip()
 REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@diora_vip").strip()
+VIP_INVITE_LINK = "https://t.me/+0e3wz6mwQe1mNjYy"
 DB_PATH = os.getenv("DB_PATH", "bot_metrics.db").strip()
 
 ADMIN_IDS = {8250878878}
@@ -616,15 +617,4 @@ async def on_balance(message: Message) -> None:
     rec = get_user_record(user.id)
     balance = int(rec["balance"]) if rec else 0
     vip_dt = parse_dt(rec["vip_until"]) if rec else None
-    now = utc_now_dt()
-
-    if vip_dt and vip_dt > now:
-        vip_status = f"Faol (gacha: <code>{fmt_dt(vip_dt)}</code>)"
-    else:
-        vip_status = "Faol emas"
-
-    await message.answer(
-        f"💰 <b>Balans:</b> <b>{balance:,} so'm</b>\n"
-        f"💎 <b>1 oylik obuna:</b> <b>{SUB_PRICE:,} so'm</b>\n"
-        f"📌 <b>VIP holati:</b> {vip_status}"
-    )
+    
