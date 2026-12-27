@@ -410,13 +410,12 @@ async def fallback_text(message: Message) -> None:
 
 async def on_startup(bot: Bot) -> None:
     init_db()
-        base_url = WEBHOOK_BASE_URL.strip()
+    base_url = WEBHOOK_BASE_URL.strip()
     if base_url.startswith("["):
         base_url = base_url.strip("[]").split("]")[0].strip()
     if not base_url.startswith("https://"):
         base_url = "https://stripchat-bot.onrender.com"
     webhook_url = f"{base_url.rstrip('/')}{WEBHOOK_PATH}"
-
     await bot.set_webhook(url=webhook_url, drop_pending_updates=True)
 
 
