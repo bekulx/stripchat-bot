@@ -31,7 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger("vip_referral_bot")
 
 # --- Konfiguratsiya ---
-BOT_TOKEN = "9086282120:AAFoalsgs30hRmhAreeMs-HVFEKVzzKV9dM"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/bot").strip()
 if not WEBHOOK_PATH.startswith("/"):
@@ -44,6 +44,7 @@ BANNER_URL = os.getenv("BANNER_URL", "").strip()
 REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@diora_vip").strip()
 VIP_INVITE_LINK = "https://t.me/+0e3wz6mwQe1mNjYy"
 DB_PATH = os.getenv("DB_PATH", "bot_metrics.db").strip()
+WEBHOOK_SECRET_TOKEN = os.getenv("WEBHOOK_SECRET_TOKEN", "").strip() or None
 
 ADMIN_IDS = {8250878878}
 REFERRAL_REWARD = 1000
@@ -615,4 +616,442 @@ async def on_balance(message: Message) -> None:
     if not user:
         return
     touch_user(user.id, user.full_name, user.username)
-    rec = get_user_record(user.id
+    rec = get_user_record(user.id)
+    if not rec:
+        await message.answer("Foydalanuvchi ma'lumotlari topilmadi.")
+        return
+
+    vip_until = parse_dt(rec["vip_until"])
+    vip_text = (
+        vip_until.strftime("%d.%m.%Y %H:%M UTC")
+        if vip_until and vip_until > utc_now_dt()
+        else "Faol emas"
+    )
+    await message.answer(
+        f"💰 <b>Balansingiz:</b> {int(rec['balance']):,} so'm\n"
+        f"💎 <b>VIP obuna:</b> {vip_text}",
+        reply_markup=build_vip_inline(),
+    )
+
+
+@dp.message(F.text == "👥 Referal")
+async def on_referral(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    touch_user(user.id, user.full_name, user.username)
+    me = await message.bot.get_me()
+    referrals = count_user_referrals(user.id)
+    link = f"https://t.me/{me.username}?start=ref_{user.id}"
+    await message.answer(
+        "👥 <b>Referal dasturi</b>\n\n"
+        f"Har bir taklif qilgan do'stingiz majburiy kanalga obuna bo'lgach "
+        f"balansingizga <b>{REFERRAL_REWARD:,} so'm</b> qo'shiladi.\n\n"
+        f"✅ Mukofotlangan referallar: <b>{referrals}</b>\n\n"
+        f"🔗 Sizning referal havolangiz:\n<code>{link}</code>"
+    )
+
+
+@dp.message(F.text == "🎟 Promo kod")
+async def on_promo_start(message: Message, state: FSMContext) -> None:
+    user = message.from_user
+    if not user:
+        return
+    touch_user(user.id, user.full_name, user.username)
+    await state.set_state(UserFlow.waiting_promo_code)
+    await message.answer("5 belgidan iborat promo kodni yuboring. Bekor qilish uchun /cancel yozing.")
+
+
+@dp.message(UserFlow.waiting_promo_code)
+async def on_promo_code(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not message.text:
+        await message.answer("Promo kod matn ko'rinishida yuborilishi kerak.")
+        return
+    if message.text.strip().lower() == "/cancel":
+        await state.clear()
+        await message.answer("Promo kod kiritish bekor qilindi.")
+        return
+
+    touch_user(message.from_user.id, message.from_user.full_name, message.from_user.username)
+    ok, result = redeem_promo_code(message.from_user.id, message.text)
+    await state.clear()
+    await message.answer(
+        ("✅ " if ok else "❌ ") + result,
+        reply_markup=build_main_keyboard(message.from_user.id in ADMIN_IDS),
+    )
+
+
+@dp.message(F.text == "✅ VIP KANAL ✅")
+async def on_vip_channel(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    touch_user(user.id, user.full_name, user.username)
+    rec = get_user_record(user.id)
+    vip_until = parse_dt(rec["vip_until"]) if rec else None
+    if vip_until and vip_until > utc_now_dt():
+        await message.answer(
+            f"💎 VIP obunangiz faol.\nAmal qilish muddati: "
+            f"<b>{vip_until.strftime('%d.%m.%Y %H:%M UTC')}</b>\n\n"
+            f"🔗 VIP kanal: {VIP_INVITE_LINK}"
+        )
+    else:
+        await message.answer(
+            "VIP kanalga kirish uchun 30 kunlik obuna xarid qiling.",
+            reply_markup=build_vip_inline(),
+        )
+
+
+@dp.message(F.text == "ℹ️ Bot haqida")
+async def on_about(message: Message) -> None:
+    await message.answer(
+        "<b>VIP & Referal Bot</b>\n\n"
+        "• Referal orqali balans yig'ing.\n"
+        "• Promo kod orqali balansni to'ldiring.\n"
+        "• 30 000 so'm evaziga 30 kunlik VIP obuna oling.\n"
+        "• VIP obuna faollashgach, kanal havolasi taqdim etiladi."
+    )
+
+
+@dp.message(Command("cancel"))
+async def on_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(
+        "Amal bekor qilindi.",
+        reply_markup=build_main_keyboard(bool(message.from_user and message.from_user.id in ADMIN_IDS)),
+    )
+
+
+@dp.message(F.text == "🛠 Admin panel")
+async def on_admin_panel(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    await message.answer("🛠 <b>Admin panel</b>", reply_markup=build_admin_inline())
+
+
+@dp.callback_query(F.data == "buy_vip")
+async def on_buy_vip(callback: CallbackQuery) -> None:
+    user = callback.from_user
+    if not user:
+        await callback.answer()
+        return
+
+    touch_user(user.id, user.full_name, user.username)
+    if not await check_channel_member(callback.bot, user.id):
+        await callback.answer("Avval majburiy kanalga obuna bo'ling.", show_alert=True)
+        if callback.message:
+            await callback.message.answer(
+                f"Obunani tekshirish uchun {REQUIRED_CHANNEL} kanaliga a'zo bo'ling.",
+                reply_markup=build_sub_keyboard(),
+            )
+        return
+
+    ok, result, vip_until = buy_subscription_with_balance(user.id)
+    if not ok:
+        await callback.answer("Balans yetarli emas.", show_alert=True)
+        if callback.message:
+            await callback.message.answer(result)
+        return
+
+    await callback.answer("VIP obuna faollashtirildi!")
+    if callback.message:
+        await callback.message.answer(
+            f"🎉 {result}\n"
+            f"Amal qilish muddati: <b>{vip_until}</b>\n\n"
+            f"🔗 VIP kanal: {VIP_INVITE_LINK}"
+        )
+
+
+def is_admin_callback(callback: CallbackQuery) -> bool:
+    return bool(callback.from_user and callback.from_user.id in ADMIN_IDS)
+
+
+@dp.callback_query(F.data.startswith("adm:"))
+async def on_admin_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin_callback(callback):
+        await callback.answer("Ruxsat yo'q.", show_alert=True)
+        return
+
+    action = (callback.data or "").split(":", 1)[1]
+    await callback.answer()
+
+    if action == "cancel":
+        await state.clear()
+        if callback.message:
+            await callback.message.answer("Amal bekor qilindi.")
+        return
+
+    if action == "promo_new":
+        await state.clear()
+        await state.set_state(AdminFlow.waiting_promo_amount)
+        if callback.message:
+            await callback.message.answer("Promo kod summasini so'mda kiriting (masalan: 5000).")
+        return
+
+    if action == "promo_confirm":
+        data = await state.get_data()
+        if not all(k in data for k in ("promo_amount", "promo_uses", "promo_code")):
+            if callback.message:
+                await callback.message.answer("Tasdiqlash uchun tayyor promo kod topilmadi.")
+            return
+        ok, expires = create_promo_in_db(
+            str(data["promo_code"]),
+            int(data["promo_amount"]),
+            int(data["promo_uses"]),
+            callback.from_user.id,
+        )
+        await state.clear()
+        if callback.message:
+            if ok:
+                await callback.message.answer(
+                    f"✅ Promo kod yaratildi: <code>{data['promo_code']}</code>\\n"
+                    f"Amal qilish muddati: <b>{expires} UTC</b>"
+                )
+            else:
+                await callback.message.answer("Bu promo kod allaqachon mavjud. Yangi kod yarating.")
+        return
+
+    if action == "promo_regen":
+        data = await state.get_data()
+        if not all(k in data for k in ("promo_amount", "promo_uses")):
+            if callback.message:
+                await callback.message.answer("Avval promo kod yaratish jarayonini boshlang.")
+            return
+        code = generate_promo_code()
+        await state.update_data(promo_code=code)
+        if callback.message:
+            await callback.message.answer(
+                f"🎟 <b>Yangi promo kod</b>\\n\\n"
+                f"Kod: <code>{code}</code>\\n"
+                f"Qiymati: <b>{int(data['promo_amount']):,} so'm</b>\\n"
+                f"Ishlatish limiti: <b>{int(data['promo_uses'])}</b>\\n"
+                f"Amal qilish muddati: <b>{PROMO_TTL_HOURS} soat</b>",
+                reply_markup=build_promo_confirm_inline(),
+            )
+        return
+
+    if action == "promo_list":
+        rows = fetch_recent_promos(15)
+        if not callback.message:
+            return
+        if not rows:
+            await callback.message.answer("Hozircha promo kodlar mavjud emas.")
+            return
+        lines = ["🎟 <b>Oxirgi promo kodlar</b>"]
+        for row in rows:
+            exp = row["expires_at"] or "Noma'lum"
+            lines.append(
+                f"<code>{row['code']}</code> — {int(row['amount']):,} so'm; "
+                f"ishlatilgan: {row['used_count']}/{row['max_uses']}; tugash: {exp}"
+            )
+        await callback.message.answer("\n".join(lines))
+        return
+
+    if action in {"stats", "activity"}:
+        stats = fetch_stats()
+        if action == "stats":
+            text = (
+                "📈 <b>Bot statistikasi</b>\n\n"
+                f"Jami foydalanuvchilar: <b>{stats['total']}</b>\n"
+                f"So'nggi 24 soatda yangi: <b>{stats['new_24h']}</b>\n"
+                f"Faol 24 soat: <b>{stats['active_24h']}</b>\n"
+                f"Faol 7 kun: <b>{stats['active_7d']}</b>\n"
+                f"Faol 30 kun: <b>{stats['active_30d']}</b>\n"
+                f"Mukofotlangan referallar: <b>{stats['refs']}</b>\n"
+                f"Faol promo kodlar: <b>{stats['promos']}</b>\n"
+                f"Faol VIP obunalar: <b>{stats['active_vip']}</b>"
+            )
+        else:
+            text = (
+                "⚡ <b>Faollik</b>\n\n"
+                f"24 soat ichida: <b>{stats['active_24h']}</b>\n"
+                f"7 kun ichida: <b>{stats['active_7d']}</b>\n"
+                f"30 kun ichida: <b>{stats['active_30d']}</b>"
+            )
+        if callback.message:
+            await callback.message.answer(text)
+        return
+
+    if action == "recent":
+        rows = fetch_recent_users(15)
+        if not callback.message:
+            return
+        if not rows:
+            await callback.message.answer("Hozircha foydalanuvchilar yo'q.")
+            return
+        lines = ["👥 <b>Oxirgi foydalanuvchilar</b>"]
+        for row in rows:
+            username = f"@{row['username']}" if row["username"] else "username yo'q"
+            lines.append(
+                f"ID: <code>{row['uid']}</code> | {username} | "
+                f"Balans: {int(row['balance']):,} | Bosishlar: {row['clicks']}"
+            )
+        await callback.message.answer("\n".join(lines))
+        return
+
+    if action == "broadcast":
+        await state.set_state(AdminFlow.waiting_broadcast)
+        if callback.message:
+            await callback.message.answer(
+                "Barcha foydalanuvchilarga yuboriladigan xabarni jo'nating. "
+                "Bekor qilish uchun /cancel yozing."
+            )
+
+
+@dp.message(AdminFlow.waiting_promo_amount)
+async def admin_promo_amount(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    try:
+        amount = int((message.text or "").replace(" ", "").replace(",", ""))
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("Musbat butun son kiriting. Masalan: 5000")
+        return
+    await state.update_data(promo_amount=amount)
+    await state.set_state(AdminFlow.waiting_promo_uses)
+    await message.answer("Promo kod necha marta ishlatilishi mumkin? (masalan: 10)")
+
+
+@dp.message(AdminFlow.waiting_promo_uses)
+async def admin_promo_uses(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    try:
+        uses = int((message.text or "").strip())
+        if uses <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("Musbat butun son kiriting. Masalan: 10")
+        return
+
+    data = await state.get_data()
+    code = generate_promo_code()
+    await state.update_data(promo_uses=uses, promo_code=code)
+    await state.set_state(AdminFlow.waiting_promo_uses)
+    await message.answer(
+        f"🎟 <b>Promo kod tayyor</b>\n\n"
+        f"Kod: <code>{code}</code>\n"
+        f"Qiymati: <b>{int(data['promo_amount']):,} so'm</b>\n"
+        f"Ishlatish limiti: <b>{uses}</b>\n"
+        f"Amal qilish muddati: <b>{PROMO_TTL_HOURS} soat</b>\n\n"
+        "Saqlash uchun /promo_confirm, bekor qilish uchun /cancel yuboring."
+    )
+
+
+@dp.message(Command("promo_confirm"))
+async def admin_promo_confirm_command(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    data = await state.get_data()
+    if not all(k in data for k in ("promo_amount", "promo_uses", "promo_code")):
+        await message.answer("Tasdiqlash uchun tayyor promo kod yo'q.")
+        return
+    ok, expires = create_promo_in_db(
+        str(data["promo_code"]), int(data["promo_amount"]), int(data["promo_uses"]), message.from_user.id
+    )
+    await state.clear()
+    if ok:
+        await message.answer(
+            f"✅ Promo kod yaratildi: <code>{data['promo_code']}</code>\n"
+            f"Amal qilish muddati: <b>{expires} UTC</b>"
+        )
+    else:
+        await message.answer("Bu kod allaqachon mavjud. Qayta urinib ko'ring.")
+
+
+@dp.message(AdminFlow.waiting_broadcast)
+async def admin_broadcast(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    if message.text and message.text.strip().lower() == "/cancel":
+        await state.clear()
+        await message.answer("Xabar tarqatish bekor qilindi.")
+        return
+
+    await state.clear()
+    uids = fetch_all_uids()
+    sent = 0
+    failed = 0
+    status = await message.answer(f"📣 Xabar yuborish boshlandi. Jami: {len(uids)}")
+    for uid in uids:
+        try:
+            await message.copy_to(chat_id=uid)
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            logger.info("Broadcast failed for uid=%s: %s", uid, exc)
+        await asyncio.sleep(0.05)
+
+    await status.edit_text(
+        f"📣 <b>Xabar tarqatish yakunlandi</b>\n"
+        f"Yuborildi: <b>{sent}</b>\n"
+        f"Yuborilmadi: <b>{failed}</b>"
+    )
+
+
+async def on_startup(app: web.Application) -> None:
+    bot: Bot = app["bot"]
+    webhook_url = resolve_webhook_url()
+    if os.getenv("WEBHOOK_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEBHOOK_URL"):
+        pass
+    else:
+        raise RuntimeError(
+            "WEBHOOK_BASE_URL yoki RENDER_EXTERNAL_URL Environment Variable sozlanmagan."
+        )
+
+    if WEBHOOK_SECRET_TOKEN:
+        await bot.set_webhook(
+            url=webhook_url,
+            drop_pending_updates=True,
+            secret_token=WEBHOOK_SECRET_TOKEN,
+        )
+    else:
+        await bot.set_webhook(url=webhook_url, drop_pending_updates=True)
+    logger.info("Webhook o'rnatildi: %s", webhook_url)
+
+
+async def on_shutdown(app: web.Application) -> None:
+    bot: Bot = app["bot"]
+    await bot.session.close()
+    logger.info("Bot sessiyasi yopildi.")
+
+
+async def health_check(request: web.Request) -> web.Response:
+    return web.Response(text="Bot is running", status=200)
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN Environment Variable topilmadi.")
+
+    setup_storage()
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
+    app = web.Application()
+    app["bot"] = bot
+    app.router.add_get("/", health_check)
+
+    request_handler_kwargs = {"dispatcher": dp, "bot": bot}
+    if WEBHOOK_SECRET_TOKEN:
+        request_handler_kwargs["secret_token"] = WEBHOOK_SECRET_TOKEN
+
+    SimpleRequestHandler(**request_handler_kwargs).register(app, path=WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
+
+    logger.info("Bot server ishga tushmoqda: %s:%s", HOST, PORT)
+    web.run_app(app, host=HOST, port=PORT)
+
+
+if __name__ == "__main__":
+    main()
