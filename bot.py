@@ -250,11 +250,19 @@ async def cmd_start(message: Message) -> None:
         )
         return
 
-    kb = main_reply_keyboard(is_admin=user.id in ADMIN_IDS)
+        kb = main_reply_keyboard(is_admin=user.id in ADMIN_IDS)
     if BANNER_URL:
-        await message.answer_photo(photo=BANNER_URL, caption=WELCOME_TEXT, reply_markup=kb)
+        await message.answer_photo(
+            photo=BANNER_URL,
+            caption=WELCOME_TEXT,
+            reply_markup=kb,
+        )
     else:
-        await message.answer(WELCOME_TEXT, reply_markup=kb, disable_web_page_preview=False)
+        await message.answer(
+            WELCOME_TEXT,
+            reply_markup=kb,
+            disable_web_page_preview=False,
+        )
 
 
 @dp.callback_query(F.data == "check_sub")
