@@ -29,10 +29,9 @@ logging.basicConfig(
 logger = logging.getLogger("stripchat_bot")
 
 # --- Konfiguratsiya ---
-BOT_TOKEN = os.getenv(
-    "BOT_TOKEN",
-    "9086282120:AAEccFlFDI-j8S9MRJevv_EIXdGmBDAEb6s",
-).strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment o'zgaruvchisi topilmadi.")
 
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/stripchat").strip()
 if not WEBHOOK_PATH.startswith("/"):
@@ -45,7 +44,7 @@ BANNER_URL = os.getenv("BANNER_URL", "").strip()
 REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@diora_vip").strip()
 SITE_URL = "https://stripchat.global/"
 DEMO_URL = "https://stripchat.global/"
-BUY_URL = os.getenv("BUY_URL", "https://t.me/+bE3wJoIIVc1jZDM6").strip()
+BUY_URL = os.getenv("BUY_URL", "https://t.me/+bE3wJOIiVc1jZDM6").strip()
 DB_PATH = os.getenv("DB_PATH", "bot_metrics.db").strip()
 
 ADMIN_IDS = {8250878878}
@@ -74,6 +73,9 @@ def utc_now() -> str:
 
 
 def db_connect() -> sqlite3.Connection:
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
