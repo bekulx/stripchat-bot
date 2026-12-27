@@ -31,7 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger("vip_referral_bot")
 
 # --- Konfiguratsiya ---
-BOT_TOKEN = "9086282120:AAFoalsgs30hRmhAreeMs-HVFEKVzzKV9dM"
+BOT_TOKEN = "9086282120:AAGd1bBdI92IcGTqPz0U4fhsOw3NHV7_SU8"
 
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/bot").strip()
 if not WEBHOOK_PATH.startswith("/"):
