@@ -1,11 +1,16 @@
+import asyncio
+import logging
 import os
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+
 from aiogram import Bot, Dispatcher, F
-from aiogram.enums import ChatMemberStatus
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatMemberStatus, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -17,50 +22,75 @@ from aiogram.types import (
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
-BOT_TOKEN = "9086282120:AAG_qNkz5K__3iGAnj66Sshebfyu82E79AA"
-WEBHOOK_BASE_URL = os.getenv("WEBHOOK_URL", "").strip()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("stripchat_bot")
+
+# --- Konfiguratsiya ---
+BOT_TOKEN = os.getenv(
+    "BOT_TOKEN",
+    "9086282120:AAG_qNkz5K__3iGAnj66Sshebfyu82E79AA",
+).strip()
+WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").strip().rstrip("/")
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook/stripchat").strip()
-BANNER_URL = os.getenv("BANNER_URL", "").strip()
-HOST = os.getenv("HOST", "0.0.0.0")
+if not WEBHOOK_PATH.startswith("/"):
+    WEBHOOK_PATH = "/" + WEBHOOK_PATH
+
+HOST = os.getenv("HOST", "0.0.0.0").strip()
 PORT = int(os.getenv("PORT", "8080"))
 
-ADMIN_IDS = {8250878878}
-REQUIRED_CHANNEL = "@diora_vip"
-BUY_URL = "https://t.me/+bE3wJOIiVc1jZDM6"
+BANNER_URL = os.getenv("BANNER_URL", "").strip()
+REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@diora_vip").strip()
+SITE_URL = "https://stripchat.global/"
+DEMO_URL = "https://stripchat.global/"
+BUY_URL = os.getenv("BUY_URL", "https://t.me/+bE3wJoIIVc1jZDM6").strip()
+DB_PATH = os.getenv("DB_PATH", "bot_metrics.db").strip()
 
-WELCOME_TEXT = (
-    "Stripchat — dunyodagi eng yaxshi 18+ sayt boʻlib, real aloqa "
-    "va kattalar uchun jonli koʻngil ochish imkonini beradi. 🔞"
+ADMIN_IDS = {8250878878}
+
+START_CAPTION = (
+    "<b>STRIPCHAT 🍒</b>\n"
+    "Jonli efirlar, interaktiv chat va 18+ hamjamiyat.\n\n"
+    "Kerakli bo'limni pastdagi tugmalar orqali tanlang."
 )
 
-VIP_TEXT = (
+VIP_OFFER = (
     "🌸 Ширинларим, 18+ VIP каналимга кириш очилди. 🔓\n\n"
-    "Аввал биринчи ойни 399 ⭐ га улайсиз, кейинги ойларда эса "
-    "эркалабгина 199 ⭐ тўлайсиз (ярим нархидадек 🥰).\n\n"
+    "Аввал биринчи ойни 399 ⭐ га улайсиз, кейинги ойларда эса эркалабгина "
+    "199 ⭐ тўлайсиз (ярим нархидадек 🥰).\n\n"
     "Ичкарида ҳаммаси жуда шахсий ва қайноқ... 🔥 Кириш учун ёзинг 💋"
 )
 
-DB_PATH = os.getenv("DB_PATH", "bot_data.db")
+
+class BroadcastFlow(StatesGroup):
+    waiting_payload = State()
 
 
-class AdminStates(StatesGroup):
-    waiting_broadcast = State()
-
-
-def utc_now_iso() -> str:
+# --- Ma'lumotlar bazasi ---
+def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def init_db() -> None:
+def db_connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def setup_storage() -> None:
+    conn = db_connect()
     try:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                first_seen TEXT NOT NULL,
-                last_active TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS members (
+                uid INTEGER PRIMARY KEY,
+                full_name TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                joined_at TEXT NOT NULL,
+                seen_at TEXT NOT NULL,
+                clicks INTEGER NOT NULL DEFAULT 1
             )
             """
         )
@@ -69,127 +99,137 @@ def init_db() -> None:
         conn.close()
 
 
-def upsert_user(user_id: int, username: str | None) -> bool:
-    now = utc_now_iso()
-    conn = sqlite3.connect(DB_PATH)
+def touch_member(uid: int, full_name: str, username: str | None) -> tuple[bool, int]:
+    now = utc_now()
+    uname = (username or "").lstrip("@")
+    conn = db_connect()
     try:
-        row = conn.execute(
-            "SELECT user_id FROM users WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-        if row is None:
+        row = conn.execute("SELECT uid FROM members WHERE uid = ?", (uid,)).fetchone()
+        is_new = row is None
+        if is_new:
             conn.execute(
                 """
-                INSERT INTO users (user_id, username, first_seen, last_active)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO members (uid, full_name, username, joined_at, seen_at, clicks)
+                VALUES (?, ?, ?, ?, ?, 1)
                 """,
-                (user_id, username or "", now, now),
+                (uid, full_name, uname, now, now),
             )
-            conn.commit()
-            return True
-
-        conn.execute(
-            """
-            UPDATE users
-            SET username = ?, last_active = ?
-            WHERE user_id = ?
-            """,
-            (username or "", now, user_id),
-        )
+        else:
+            conn.execute(
+                """
+                UPDATE members
+                SET full_name = ?, username = ?, seen_at = ?, clicks = clicks + 1
+                WHERE uid = ?
+                """,
+                (full_name, uname, now, uid),
+            )
+        total = conn.execute("SELECT COUNT(*) AS c FROM members").fetchone()["c"]
         conn.commit()
-        return False
+        return is_new, int(total)
     finally:
         conn.close()
 
 
-def get_stats() -> dict[str, int]:
-    now = datetime.now(timezone.utc)
-    day_ago = (now - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-
-    conn = sqlite3.connect(DB_PATH)
+def fetch_audience_stats() -> dict[str, int]:
+    conn = db_connect()
     try:
-        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        daily_new = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE first_seen >= ?",
-            (day_ago,),
-        ).fetchone()[0]
-        weekly_new = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE first_seen >= ?",
-            (week_ago,),
-        ).fetchone()[0]
-        daily_active = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE last_active >= ?",
-            (day_ago,),
-        ).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) AS c FROM members").fetchone()["c"]
+        new_24h = conn.execute(
+            "SELECT COUNT(*) AS c FROM members WHERE joined_at >= datetime('now', '-1 day')"
+        ).fetchone()["c"]
+        active_24h = conn.execute(
+            "SELECT COUNT(*) AS c FROM members WHERE seen_at >= datetime('now', '-1 day')"
+        ).fetchone()["c"]
+        active_7d = conn.execute(
+            "SELECT COUNT(*) AS c FROM members WHERE seen_at >= datetime('now', '-7 days')"
+        ).fetchone()["c"]
+        active_30d = conn.execute(
+            "SELECT COUNT(*) AS c FROM members WHERE seen_at >= datetime('now', '-30 days')"
+        ).fetchone()["c"]
         return {
             "total": int(total),
-            "daily_new": int(daily_new),
-            "weekly_new": int(weekly_new),
-            "daily_active": int(daily_active),
+            "new_24h": int(new_24h),
+            "active_24h": int(active_24h),
+            "active_7d": int(active_7d),
+            "active_30d": int(active_30d),
         }
     finally:
         conn.close()
 
 
-def get_all_users() -> list[int]:
-    conn = sqlite3.connect(DB_PATH)
+def fetch_recent_members(limit: int = 10) -> list[sqlite3.Row]:
+    conn = db_connect()
     try:
-        rows = conn.execute("SELECT user_id FROM users").fetchall()
-        return [int(r[0]) for r in rows]
+        return conn.execute(
+            "SELECT uid, full_name, username, seen_at, clicks FROM members ORDER BY seen_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
     finally:
         conn.close()
 
 
-def main_reply_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
-    rows = [[KeyboardButton(text="✅ VIP KANAL ✅")]]
+def fetch_all_uids() -> list[int]:
+    conn = db_connect()
+    try:
+        rows = conn.execute("SELECT uid FROM members").fetchall()
+        return [int(r["uid"]) for r in rows]
+    finally:
+        conn.close()
+
+
+# --- Tugmalar (Reply & Inline) ---
+def build_main_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
+    keyboard = [
+        [KeyboardButton(text="✅ VIP KANAL ✅")],
+        [KeyboardButton(text="🌐 Stripchat sayti"), KeyboardButton(text="🔥 Demo / Live")],
+        [KeyboardButton(text="ℹ️ Bot haqida")],
+    ]
     if is_admin:
-        rows.append([KeyboardButton(text="🛠 Admin panel")])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+        keyboard.append([KeyboardButton(text="🛠 Admin panel")])
+    return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
 
-def sub_keyboard() -> InlineKeyboardMarkup:
-    channel_clean = REQUIRED_CHANNEL.lstrip("@")
+def build_sub_keyboard() -> InlineKeyboardMarkup:
+    slug = REQUIRED_CHANNEL.lstrip("@")
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📢 Kanalga kirish", url=f"https://t.me/{slug}")],
+            [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="verify_sub")],
+        ]
+    )
+
+
+def build_vip_inline() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💎 VIP ulash", url=BUY_URL)],
+            [InlineKeyboardButton(text="🌐 Rasmiy sayt", url=SITE_URL)],
+        ]
+    )
+
+
+def build_admin_inline() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text="📢 Kanalga oʻtish",
-                    url=f"https://t.me/{channel_clean}",
-                )
+                InlineKeyboardButton(text="📈 Faol & Yangi", callback_data="adm:stats"),
+                InlineKeyboardButton(text="👥 Oxirgi userlar", callback_data="adm:recent"),
             ],
             [
-                InlineKeyboardButton(
-                    text="🔄 Obunani tekshirish",
-                    callback_data="check_sub",
-                )
+                InlineKeyboardButton(text="📣 Reklama (Matn/Media)", callback_data="adm:promo"),
+                InlineKeyboardButton(text="🔗 Webhook info", callback_data="adm:hook"),
             ],
+            [InlineKeyboardButton(text="🧹 FSM bekor qilish", callback_data="adm:cancel")],
         ]
     )
 
 
-def vip_buy_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="💳 Sotib olish", url=BUY_URL)]
-        ]
-    )
-
-
-def admin_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="📊 Statistika", callback_data="adm_stats")],
-            [InlineKeyboardButton(text="📣 Reklama yuborish", callback_data="adm_broadcast")],
-        ]
-    )
-
-
-async def is_subscribed(bot: Bot, user_id: int) -> bool:
-    if user_id in ADMIN_IDS:
+# --- Yordamchi funksiyalar ---
+async def check_channel_member(bot: Bot, uid: int) -> bool:
+    if uid in ADMIN_IDS:
         return True
     try:
-        member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=user_id)
+        member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL, user_id=uid)
         return member.status in {
             ChatMemberStatus.CREATOR,
             ChatMemberStatus.ADMINISTRATOR,
@@ -199,244 +239,286 @@ async def is_subscribed(bot: Bot, user_id: int) -> bool:
         return False
 
 
-async def notify_admins_new_user(bot: Bot, message: Message, total_users: int) -> None:
-    user = message.from_user
+async def alert_admins_new_member(bot: Bot, msg: Message, total_users: int) -> None:
+    user = msg.from_user
     if not user:
         return
-    uname = f"@{user.username}" if user.username else "yoʻq"
+    handle = f"@{user.username}" if user.username else "yo'q"
     text = (
-        "🆕 Yangi foydalanuvchi kirdi!\n"
-        f"👤 Ism: {user.full_name}\n"
-        f"🔗 Username: {uname}\n"
-        f"🆔 ID: <code>{user.id}</code>\n"
-        f"📊 Jami: {total_users}"
+        "🆕 <b>Yangi foydalanuvchi qo'shildi</b>\n"
+        f"• Ism: {user.full_name}\n"
+        f"• Username: {handle}\n"
+        f"• ID: <code>{user.id}</code>\n"
+        f"• Jami baza: <b>{total_users}</b>"
     )
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML")
-        except Exception:
-            pass
+            await bot.send_message(admin_id, text)
+        except Exception as exc:
+            logger.warning("Admin xabari yuborilmadi (%s): %s", admin_id, exc)
 
 
-def format_stats_text() -> str:
-    s = get_stats()
+async def deliver_start_ui(msg: Message, is_admin: bool) -> None:
+    markup = build_main_keyboard(is_admin=is_admin)
+    if BANNER_URL:
+        try:
+            await msg.answer_photo(photo=BANNER_URL, caption=START_CAPTION, reply_markup=markup)
+            return
+        except Exception as exc:
+            logger.warning("Banner yuborilmadi: %s", exc)
+    await msg.answer(START_CAPTION, reply_markup=markup)
+
+
+def format_stats_report() -> str:
+    s = fetch_audience_stats()
     return (
-        "📊 <b>Bot statistikasi</b>\n\n"
-        f"👥 Umumiy foydalanuvchilar: <b>{s['total']}</b>\n"
-        f"🆕 Kunlik yangi (24s): <b>{s['daily_new']}</b>\n"
-        f"📅 Haftalik yangi (7k): <b>{s['weekly_new']}</b>\n"
-        f"⚡ Kunlik faol (24s): <b>{s['daily_active']}</b>"
+        "📈 <b>Auditoriya hisoboti</b>\n\n"
+        f"• Jami foydalanuvchilar: <b>{s['total']}</b>\n"
+        f"• Yangi (24 soat): <b>{s['new_24h']}</b>\n"
+        f"• Faol (24 soat): <b>{s['active_24h']}</b>\n"
+        f"• Faol (7 kun): <b>{s['active_7d']}</b>\n"
+        f"• Faol (30 kun): <b>{s['active_30d']}</b>"
     )
 
 
-dp = Dispatcher()
+# --- Dispatcher ---
+dp = Dispatcher(storage=MemoryStorage())
 
 
 @dp.message(CommandStart())
-async def cmd_start(message: Message) -> None:
+async def on_start(message: Message) -> None:
     user = message.from_user
     if not user:
         return
 
-    is_new = upsert_user(user.id, user.username)
+    is_new, total_users = touch_member(user.id, user.full_name, user.username)
     if is_new:
-        stats = get_stats()
-        await notify_admins_new_user(message.bot, message, stats["total"])
+        await alert_admins_new_member(message.bot, message, total_users)
 
-    if not await is_subscribed(message.bot, user.id):
+    if not await check_channel_member(message.bot, user.id):
         await message.answer(
-            f"Davom etish uchun {REQUIRED_CHANNEL} kanaliga obuna boʻling:",
-            reply_markup=sub_keyboard(),
+            f"Botdan foydalanish uchun {REQUIRED_CHANNEL} kanaliga obuna bo'ling.",
+            reply_markup=build_sub_keyboard(),
         )
         return
 
-        kb = main_reply_keyboard(is_admin=user.id in ADMIN_IDS)
-    if BANNER_URL:
-        await message.answer_photo(
-            photo=BANNER_URL,
-            caption=WELCOME_TEXT,
-            reply_markup=kb,
-        )
-    else:
-        await message.answer(
-            WELCOME_TEXT,
-            reply_markup=kb,
-            disable_web_page_preview=False,
-        )
+    await deliver_start_ui(message, is_admin=user.id in ADMIN_IDS)
 
 
-@dp.callback_query(F.data == "check_sub")
-async def cb_check_sub(callback: CallbackQuery) -> None:
+@dp.callback_query(F.data == "verify_sub")
+async def on_verify_sub(callback: CallbackQuery) -> None:
     user = callback.from_user
     if not user:
         return
 
-    if await is_subscribed(callback.bot, user.id):
-        await callback.message.delete()
-        await callback.message.answer(
-            WELCOME_TEXT,
-            reply_markup=main_reply_keyboard(is_admin=user.id in ADMIN_IDS),
-            disable_web_page_preview=False,
-        )
+    if await check_channel_member(callback.bot, user.id):
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        await deliver_start_ui(callback.message, is_admin=user.id in ADMIN_IDS)
         await callback.answer("Obuna tasdiqlandi!")
     else:
-        await callback.answer("Hali obuna boʻlmagansiz!", show_alert=True)
+        await callback.answer("Avval kanalga obuna bo'ling!", show_alert=True)
 
 
 @dp.message(F.text == "✅ VIP KANAL ✅")
-async def vip_channel_handler(message: Message) -> None:
+async def on_vip_button(message: Message) -> None:
     user = message.from_user
     if not user:
         return
+    touch_member(user.id, user.full_name, user.username)
 
-    upsert_user(user.id, user.username)
-
-    if not await is_subscribed(message.bot, user.id):
+    if not await check_channel_member(message.bot, user.id):
         await message.answer(
-            f"VIP kanal maʼlumotini koʻrish uchun {REQUIRED_CHANNEL} kanaliga obuna boʻling:",
-            reply_markup=sub_keyboard(),
+            f"VIP bo'lim uchun {REQUIRED_CHANNEL} kanaliga obuna bo'ling.",
+            reply_markup=build_sub_keyboard(),
         )
         return
 
-    await message.answer(VIP_TEXT, reply_markup=vip_buy_keyboard())
+    await message.answer(VIP_OFFER, reply_markup=build_vip_inline())
 
 
+@dp.message(F.text == "🌐 Stripchat sayti")
+async def on_site_button(message: Message) -> None:
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🌐 Saytga o'tish", url=SITE_URL)]]
+    )
+    await message.answer("Rasmiy platforma havolasi:", reply_markup=kb)
+
+
+@dp.message(F.text == "🔥 Demo / Live")
+async def on_demo_button(message: Message) -> None:
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🔥 Efirlarni ko'rish", url=DEMO_URL)]]
+    )
+    await message.answer("Jonli efirlar ro'yxati:", reply_markup=kb)
+
+
+@dp.message(F.text == "ℹ️ Bot haqida")
+async def on_about_button(message: Message) -> None:
+    await message.answer(
+        "Ushbu bot 18+ VIP kanal ma'lumotlari, tezkor havolalar va faol foydalanuvchilar "
+        "uchun bildirishnomalar bilan ishlaydi."
+    )
+
+
+# --- Admin bo'limi ---
 @dp.message(Command("admin"))
 @dp.message(F.text == "🛠 Admin panel")
-async def cmd_admin(message: Message) -> None:
-    user = message.from_user
-    if not user or user.id not in ADMIN_IDS:
+async def on_admin_panel(message: Message) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
-    await message.answer("Admin panel:", reply_markup=admin_keyboard())
+    await message.answer("🛠 <b>Admin boshqaruv paneli</b>", reply_markup=build_admin_inline())
 
 
-@dp.message(Command("stats"))
-async def cmd_stats(message: Message) -> None:
-    user = message.from_user
-    if not user or user.id not in ADMIN_IDS:
+@dp.callback_query(F.data == "adm:stats")
+async def on_adm_stats(callback: CallbackQuery) -> None:
+    if not callback.from_user or callback.from_user.id not in ADMIN_IDS:
         return
-    await message.answer(format_stats_text(), parse_mode="HTML")
-
-
-@dp.callback_query(F.data == "adm_stats")
-async def cb_adm_stats(callback: CallbackQuery) -> None:
-    user = callback.from_user
-    if not user or user.id not in ADMIN_IDS:
-        return
-    await callback.message.answer(format_stats_text(), parse_mode="HTML")
+    await callback.message.answer(format_stats_report(), reply_markup=build_admin_inline())
     await callback.answer()
 
 
-@dp.callback_query(F.data == "adm_broadcast")
-async def cb_adm_broadcast(callback: CallbackQuery, state: FSMContext) -> None:
-    user = callback.from_user
-    if not user or user.id not in ADMIN_IDS:
+@dp.callback_query(F.data == "adm:recent")
+async def on_adm_recent(callback: CallbackQuery) -> None:
+    if not callback.from_user or callback.from_user.id not in ADMIN_IDS:
         return
-    await state.set_state(AdminStates.waiting_broadcast)
-    await callback.message.answer("Barcha foydalanuvchilarga yuboriladigan reklama matnini yozing:")
+    rows = fetch_recent_members(10)
+    if not rows:
+        await callback.message.answer("Hozircha foydalanuvchilar yo'q.")
+        await callback.answer()
+        return
+
+    lines = ["👥 <b>Oxirgi 10 ta faol foydalanuvchi</b>\n"]
+    for idx, r in enumerate(rows, start=1):
+        handle = f"@{r['username']}" if r["username"] else "—"
+        lines.append(f"{idx}. <code>{r['uid']}</code> | {handle} | {r['clicks']}x | {r['seen_at']}")
+    await callback.message.answer("\n".join(lines), reply_markup=build_admin_inline())
     await callback.answer()
 
 
-@dp.message(AdminStates.waiting_broadcast)
-async def process_broadcast(message: Message, state: FSMContext) -> None:
-    user = message.from_user
-    if not user or user.id not in ADMIN_IDS:
+@dp.callback_query(F.data == "adm:hook")
+async def on_adm_hook(callback: CallbackQuery) -> None:
+    if not callback.from_user or callback.from_user.id not in ADMIN_IDS:
+        return
+    info = await callback.bot.get_webhook_info()
+    text = (
+        "🔗 <b>Webhook holati</b>\n"
+        f"• URL: <code>{info.url or 'yoq'}</code>\n"
+        f"• Kutilayotgan update: <b>{info.pending_update_count}</b>\n"
+        f"• Oxirgi xato: <code>{info.last_error_message or 'yoq'}</code>"
+    )
+    await callback.message.answer(text, reply_markup=build_admin_inline())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "adm:cancel")
+async def on_adm_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or callback.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    await callback.message.answer("Jarayon bekor qilindi.", reply_markup=build_admin_inline())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "adm:promo")
+async def on_adm_promo(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or callback.from_user.id not in ADMIN_IDS:
+        return
+    await state.set_state(BroadcastFlow.waiting_payload)
+    await callback.message.answer(
+        "📣 Reklama yuborish uchun <b>matn</b>, <b>rasm (caption bilan)</b> yoki "
+        "<b>video (caption bilan)</b> yuboring.\n"
+        "Bekor qilish: /cancel"
+    )
+    await callback.answer()
+
+
+@dp.message(Command("cancel"))
+async def on_cancel_cmd(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    await message.answer("Bekor qilindi.", reply_markup=build_admin_inline())
+
+
+async def send_promo_copy(bot: Bot, uid: int, src: Message) -> None:
+    if src.photo:
+        await bot.send_photo(
+            uid,
+            photo=src.photo[-1].file_id,
+            caption=src.caption,
+            reply_markup=src.reply_markup,
+        )
+    elif src.video:
+        await bot.send_video(
+            uid,
+            video=src.video.file_id,
+            caption=src.caption,
+            reply_markup=src.reply_markup,
+        )
+    elif src.text:
+        await bot.send_message(uid, src.text, reply_markup=src.reply_markup)
+    else:
+        await src.copy_to(uid)
+
+
+@dp.message(BroadcastFlow.waiting_payload)
+async def on_promo_payload(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
     await state.clear()
 
-    text = (message.text or "").strip()
-    if not text:
-        await message.answer("Matn boʻsh boʻlmasligi kerak.")
-        return
+    uids = fetch_all_uids()
+    delivered = 0
+    errors = 0
 
-    users = get_all_users()
-    sent = 0
-    failed = 0
-
-    for uid in users:
+    for uid in uids:
         try:
-            await message.bot.send_message(chat_id=uid, text=text)
-            sent += 1
+            await send_promo_copy(message.bot, uid, message)
+            delivered += 1
+            await asyncio.sleep(0.03)
         except Exception:
-            failed += 1
+            errors += 1
 
     await message.answer(
-        f"✅ Reklama yuborildi: {sent}\n❌ Xato: {failed}",
-        reply_markup=admin_keyboard(),
+        f"✅ Reklama yakunlandi.\n• Yetkazildi: <b>{delivered}</b>\n• Xato: <b>{errors}</b>",
+        reply_markup=build_admin_inline(),
     )
 
 
-@dp.message(Command("broadcast"))
-async def cmd_broadcast(message: Message) -> None:
-    user = message.from_user
-    if not user or user.id not in ADMIN_IDS:
-        return
-
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
-        await message.answer("Foydalanish: /broadcast Reklama matni")
-        return
-
-    text = parts[1].strip()
-    users = get_all_users()
-    sent = 0
-    failed = 0
-
-    for uid in users:
-        try:
-            await message.bot.send_message(chat_id=uid, text=text)
-            sent += 1
-        except Exception:
-            failed += 1
-
-    await message.answer(f"✅ Reklama yuborildi: {sent}\n❌ Xato: {failed}")
-
-
-@dp.message(F.text)
-async def fallback_text(message: Message) -> None:
-    user = message.from_user
-    if not user:
-        return
-
-    is_new = upsert_user(user.id, user.username)
-    if is_new:
-        stats = get_stats()
-        await notify_admins_new_user(message.bot, message, stats["total"])
-
-    if not await is_subscribed(message.bot, user.id):
-        await message.answer(
-            f"Davom etish uchun {REQUIRED_CHANNEL} kanaliga obuna boʻling:",
-            reply_markup=sub_keyboard(),
-        )
-        return
-
-    await message.answer(
-        "Pastdagi tugmalardan foydalaning:",
-        reply_markup=main_reply_keyboard(is_admin=user.id in ADMIN_IDS),
-    )
-
-
+# --- Render Webhook Lifecycle ---
 async def on_startup(bot: Bot) -> None:
-    init_db()
-    base_url = WEBHOOK_BASE_URL.strip()
-    if base_url.startswith("["):
-        base_url = base_url.strip("[]").split("]")[0].strip()
-    if not base_url.startswith("https://"):
-        base_url = "https://stripchat-bot.onrender.com"
-    webhook_url = f"{base_url.rstrip('/')}{WEBHOOK_PATH}"
-    await bot.set_webhook(url=webhook_url, drop_pending_updates=True)
+    setup_storage()
+    if not WEBHOOK_BASE_URL.startswith("https://"):
+        raise RuntimeError("WEBHOOK_BASE_URL https:// bilan boshlanishi shart.")
+    url = f"{WEBHOOK_BASE_URL}{WEBHOOK_PATH}"
+    await bot.set_webhook(url=url, drop_pending_updates=True)
+    logger.info("Webhook faol: %s", url)
 
 
 async def on_shutdown(bot: Bot) -> None:
-    await bot.delete_webhook()
+    await bot.session.close()
+
+
+async def health_handler(_: web.Request) -> web.Response:
+    return web.Response(text="OK")
 
 
 def main() -> None:
-    bot = Bot(token=BOT_TOKEN)
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
 
-    app = web.Application()
+    app: web.Application = web.Application()
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+
     SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=WEBHOOK_PATH)
     setup_application(app, dp, bot=bot)
 
