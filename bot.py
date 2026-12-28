@@ -312,9 +312,12 @@ async def statistics(message: Message, bot: Bot):
 async def help_menu(message: Message, bot: Bot):
     if not await require_subscription(message, bot):
         return
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"👤 @{HELP_USERNAME}", url=f"https://t.me/{HELP_USERNAME}")]
+    ])
     await message.answer(
-        f"ℹ️ Yordam uchun admin bilan bog‘laning: "
-        f'<a href="https://t.me/{HELP_USERNAME}">@{HELP_USERNAME}</a>' 
+        "ℹ️ Yordam uchun admin bilan bog‘laning:",
+        reply_markup=keyboard,
     )
 
 
