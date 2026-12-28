@@ -27,9 +27,9 @@ VIP_CHANNEL_ID = os.getenv("VIP_CHANNEL_ID", "").strip()
 DB_PATH = os.getenv("DB_PATH", "simple_vip_bot.sqlite3")
 VIP_PRICE_UZS = 60000
 REFERRAL_REWARD_UZS = 2000
+DAILY_BONUS_UZS = 1000
 STARS_INVITE_URL = "https://t.me/+bE3wJOIiVc1jZDM6"
 UZS_VIP_INVITE_URL = "https://t.me/+0e3wz6mwQe1mNjYy"
-HELP_USERNAME = "aaaliyeva"
 TZ = timezone(timedelta(hours=5))
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook").strip() or "/webhook"
 if not WEBHOOK_PATH.startswith("/"):
@@ -86,6 +86,10 @@ def init_db():
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS daily_bonus_claims(
+            user_id INTEGER PRIMARY KEY,
+            claimed_date TEXT NOT NULL
+        );
         """)
 
 
@@ -93,7 +97,7 @@ def main_keyboard(user_id=None):
     rows = [
         [KeyboardButton(text="✅ VIP KANAL ✅")],
         [KeyboardButton(text="🔗 Referal havola"), KeyboardButton(text="💰 Mening balansim")],
-        [KeyboardButton(text="📊 Statistika"), KeyboardButton(text="ℹ️ Yordam")],
+        [KeyboardButton(text="📊 Statistika"), KeyboardButton(text="🎁 Kunlik bonus olish")],
     ]
     if user_id == ADMIN_ID and ADMIN_ID != 0:
         rows.append([KeyboardButton(text="🛠 ADMIN PANEL")])
@@ -309,16 +313,60 @@ async def statistics(message: Message, bot: Bot):
     )
 
 
-async def help_menu(message: Message, bot: Bot):
+async def daily_bonus(message: Message, bot: Bot):
     if not await require_subscription(message, bot):
         return
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"👤 @{HELP_USERNAME}", url=f"https://t.me/{HELP_USERNAME}")]
-    ])
-    await message.answer(
-        "ℹ️ Yordam uchun admin bilan bog‘laning:",
-        reply_markup=keyboard,
-    )
+
+    uid = message.from_user.id
+    today = now().date().isoformat()
+
+    # BEGIN IMMEDIATE prevents two simultaneous taps from paying twice.
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        claim = c.execute(
+            "SELECT claimed_date FROM daily_bonus_claims WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+
+        if claim and claim["claimed_date"] == today:
+            row = c.execute(
+                "SELECT balance FROM users WHERE user_id=?", (uid,)
+            ).fetchone()
+            balance_amount = row["balance"] if row else 0
+            already_claimed = True
+        else:
+            c.execute(
+                """INSERT INTO daily_bonus_claims(user_id, claimed_date)
+                   VALUES(?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET claimed_date=excluded.claimed_date""",
+                (uid, today),
+            )
+            c.execute(
+                "UPDATE users SET balance=balance+? WHERE user_id=?",
+                (DAILY_BONUS_UZS, uid),
+            )
+            c.execute(
+                """INSERT INTO transactions(user_id,amount,reason,created_at)
+                   VALUES(?,?,?,?)""",
+                (uid, DAILY_BONUS_UZS, "Kunlik bonus", now().isoformat()),
+            )
+            row = c.execute(
+                "SELECT balance FROM users WHERE user_id=?", (uid,)
+            ).fetchone()
+            balance_amount = row["balance"] if row else 0
+            already_claimed = False
+
+    if already_claimed:
+        await message.answer(
+            "🎁 Bugungi kunlik bonusni olib bo‘lgansiz. "
+            "Ertaga yana 1 000 so‘m olishingiz mumkin.\\n"
+            f"💰 Balansingiz: {balance_amount:,} so‘m"
+        )
+    else:
+        await message.answer(
+            "🎉 Kunlik bonus muvaffaqiyatli olindi: +1 000 so‘m!\\n"
+            f"💰 Yangi balans: {balance_amount:,} so‘m"
+        )
 
 
 async def admin_panel(message: Message):
@@ -392,7 +440,7 @@ def normalize_button_text(value: str) -> str:
     """Normalize Telegram reply-keyboard text, ignoring emoji/punctuation differences."""
     import unicodedata
     # U+2139 (ℹ) is classified as a letter and NFKC converts it to "i".
-    # Remove it first so the "ℹ️ Yordam" button normalizes to "yordam".
+    # Strip non-alphanumeric symbols before normalizing menu button labels.
     value = (value or "").replace("\u2139", "")
     value = unicodedata.normalize("NFKC", value).casefold()
     return "".join(ch for ch in value if ch.isalnum())
@@ -426,7 +474,7 @@ async def handle_text_message(message: Message, bot: Bot):
             "referalhavola": lambda: referral_link(message, bot),
             "meningbalansim": lambda: balance(message, bot),
             "statistika": lambda: statistics(message, bot),
-            "yordam": lambda: help_menu(message, bot),
+            "kunlikbonusolish": lambda: daily_bonus(message, bot),
             "adminpanel": lambda: admin_panel(message),
         }
         if key in routes:
