@@ -144,15 +144,40 @@ async def task_start(q):
  with db() as c:c.execute('INSERT OR REPLACE INTO pending VALUES(?,?)',(q.from_user.id,tid))
  await q.message.answer('Vazifa dalilini keyingi xabarda yuboring.');await q.answer()
 async def proof(m,bot):
+ # Dalil matn, rasm, video yoki hujjat bo‘lishi mumkin.
  with db() as c:
-  p=c.execute('SELECT task_id FROM pending WHERE user_id=?',(m.from_user.id,)).fetchone()
-  if not p:return False
-  tid=p['task_id']
-  try:c.execute('INSERT INTO submissions(task_id,user_id,proof) VALUES(?,?,?)',(tid,m.from_user.id,m.text or '[media]'))
-  except sqlite3.IntegrityError:await m.answer('Dalil avval yuborilgan.');return True
+  pending=c.execute('SELECT task_id FROM pending WHERE user_id=?',(m.from_user.id,)).fetchone()
+  if not pending:return False
+  tid=int(pending['task_id'])
+  if m.text and m.text.startswith('/'):
+   await m.answer('Avval vazifa dalilini yuboring yoki /cancel bilan bekor qiling.')
+   return True
+  if m.photo: proof_value='photo:'+m.photo[-1].file_id
+  elif m.video: proof_value='video:'+m.video.file_id
+  elif m.document: proof_value='document:'+m.document.file_id
+  elif m.text: proof_value='text:'+m.text
+  else:
+   await m.answer('Dalil sifatida matn, rasm, video yoki fayl yuboring.')
+   return True
+  try:
+   c.execute('INSERT INTO submissions(task_id,user_id,proof) VALUES(?,?,?)',(tid,m.from_user.id,proof_value))
+  except sqlite3.IntegrityError:
+   await m.answer('Bu vazifa uchun dalil avval yuborilgan.')
+   c.execute('DELETE FROM pending WHERE user_id=?',(m.from_user.id,))
+   return True
   c.execute('DELETE FROM pending WHERE user_id=?',(m.from_user.id,))
- for a in ADMINS:await bot.send_message(a,f'Vazifa dalili: user {m.from_user.id}, task {tid}\n{m.text or "[media]"}',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Tasdiqlash',callback_data=f'approve:{tid}:{m.from_user.id}'),InlineKeyboardButton(text='Rad etish',callback_data=f'reject:{tid}:{m.from_user.id}')]]))
- await m.answer('Dalil adminga yuborildi.');return True
+ for admin_id in ADMINS:
+  markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Tasdiqlash',callback_data=f'approve:{tid}:{m.from_user.id}'),InlineKeyboardButton(text='Rad etish',callback_data=f'reject:{tid}:{m.from_user.id}')]])
+  caption=f'Vazifa dalili: user {m.from_user.id}, task {tid}'
+  try:
+   if m.photo or m.video or m.document:
+    await bot.copy_message(admin_id,m.chat.id,m.message_id,caption=caption,reply_markup=markup)
+   else:
+    await bot.send_message(admin_id,caption+'\n'+m.text,reply_markup=markup)
+  except Exception:
+   logging.exception('Task proof admin delivery failed: %s',admin_id)
+ await m.answer('✅ Dalil adminga yuborildi. Tekshiruv natijasi sizga xabar qilinadi.')
+ return True
 async def review(q):
  if q.from_user.id not in ADMINS:return await q.answer('Ruxsat yo‘q',show_alert=True)
  action,tid,uid=q.data.split(':');tid=int(tid);uid=int(uid)
@@ -219,6 +244,19 @@ async def expiry(bot):
      with db() as c:c.execute("UPDATE users SET vip='expired',grace=NULL WHERE id=?",(u['id'],))
   except Exception:logging.exception('Expiry task')
   await asyncio.sleep(300)
+async def cancel_user_flow(m):
+ with db() as c:c.execute('DELETE FROM pending WHERE user_id=?',(m.from_user.id,))
+ await m.answer('Joriy amal bekor qilindi.',reply_markup=keyboard())
+
+async def spin_button(m): await game(m,'spin')
+async def box_button(m): await game(m,'box')
+async def weekly_button(m): await board(m,True)
+async def alltime_button(m): await board(m,False)
+async def referral_button(m,bot): await ref_link(m,bot)
+async def vip_button(m,bot): await vip(m,bot)
+async def help_button(m):
+ await m.answer('Yordam: kerakli bo‘limni menyudan tanlang.\nVazifa dalilini yuborishni bekor qilish: /cancel\nMuammo bo‘lsa admin bilan bog‘laning.')
+
 def main():
  if not TOKEN:raise RuntimeError('BOT_TOKEN Environment Variable kiritilmagan')
  if not WEBHOOK_BASE:raise RuntimeError('WEBHOOK_URL yoki Render tomonidan beriladigan RENDER_EXTERNAL_URL kerak')
@@ -239,15 +277,29 @@ def main():
   await bot.session.close()
  dp.startup.register(on_startup)
  dp.shutdown.register(on_shutdown)
- dp.message.register(start,CommandStart());dp.callback_query.register(lambda q:check_subscription(q,bot),F.data=='check')
- dp.callback_query.register(task_start,F.data.startswith('task:'));dp.callback_query.register(review,F.data.startswith(('approve:','reject:')))
+ dp.message.register(start,CommandStart())
+ dp.message.register(cancel_user_flow,Command('cancel'))
+ dp.callback_query.register(lambda q:check_subscription(q,bot),F.data=='check')
+ dp.callback_query.register(task_start,F.data.startswith('task:'))
+ dp.callback_query.register(review,F.data.startswith(('approve:','reject:')))
  dp.pre_checkout_query.register(checkout);dp.message.register(paid,F.successful_payment)
  dp.message.register(admin,Command('admin'));dp.message.register(adjust,Command('balance'));dp.message.register(addtask,Command('addtask'));dp.message.register(report,Command('report'))
- dp.message.register(profile,F.text=='👤 Profil');dp.message.register(balance,F.text=='💰 Balans');dp.message.register(daily,F.text=='🎁 Kunlik bonus')
- dp.message.register(lambda m:game(m,'spin'),F.text=='🎡 Omad g‘ildiragi');dp.message.register(lambda m:game(m,'box'),F.text=='🎁 Sirli quti')
- dp.message.register(tasks,F.text=='📋 Vazifalar');dp.message.register(lambda m:board(m,True),F.text=='🏆 Haftalik TOP');dp.message.register(lambda m:board(m,False),F.text=='🌟 Umumiy TOP')
- dp.message.register(lambda m:ref_link(m,bot),F.text=='🔗 Referal havola');dp.message.register(stats,F.text=='📊 Statistika');dp.message.register(lambda m:vip(m,bot),F.text=='⭐ VIP obuna')
- dp.message.register(lambda m:m.answer('Menyudan kerakli bo‘limni tanlang.'),F.text=='ℹ️ Yordam');dp.message.register(lambda m:proof(m,bot),F.text)
+ dp.message.register(profile,F.text=='👤 Profil')
+ dp.message.register(balance,F.text=='💰 Balans')
+ dp.message.register(daily,F.text=='🎁 Kunlik bonus')
+ dp.message.register(spin_button,F.text=='🎡 Omad g‘ildiragi')
+ dp.message.register(box_button,F.text=='🎁 Sirli quti')
+ dp.message.register(tasks,F.text=='📋 Vazifalar')
+ dp.message.register(weekly_button,F.text=='🏆 Haftalik TOP')
+ dp.message.register(alltime_button,F.text=='🌟 Umumiy TOP')
+ dp.message.register(referral_button,F.text=='🔗 Referal havola')
+ dp.message.register(stats,F.text=='📊 Statistika')
+ dp.message.register(vip_button,F.text=='⭐ VIP obuna')
+ dp.message.register(help_button,F.text=='ℹ️ Yordam')
+ # Kutayotgan vazifa dalili: matn ham, media ham qabul qilinadi.
+ dp.message.register(lambda m:proof(m,bot),F.text | F.photo | F.video | F.document)
+ async def unknown_callback(q): await q.answer('Bu tugma eskirgan yoki mavjud emas. Menyudan qayta tanlang.',show_alert=True)
+ dp.callback_query.register(unknown_callback)
  app=web.Application()
  async def health(_request): return web.Response(text='Bot is running',status=200)
  app.router.add_get('/',health)
