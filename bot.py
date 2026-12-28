@@ -455,22 +455,29 @@ def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
 
+    # IMPORTANT: aiogram handlers must be async callables. A synchronous lambda
+    # returning a coroutine is NOT awaited by aiogram, which made every menu
+    # button appear completely unresponsive while /start continued to work.
+    async def on_check_subscription(call: CallbackQuery):
+        await check_subscription_callback(call, bot)
+
+    async def on_buy_vip_balance(call: CallbackQuery):
+        await buy_vip_balance(call, bot)
+
+    async def on_balance_short(call: CallbackQuery):
+        await call.answer("Balans yetarli emas. Referal havolangizni ulashing.")
+
+    async def on_text_message(message: Message):
+        await handle_text_message(message, bot)
+
     dp.message.register(start, CommandStart())
-    dp.callback_query.register(
-        lambda call: check_subscription_callback(call, bot),
-        F.data == "check_subscription",
-    )
-    dp.callback_query.register(lambda call: buy_vip_balance(call, bot),
-                               F.data == "buy_vip_balance")
-    dp.callback_query.register(lambda call: call.answer("Balans yetarli emas. Referal havolangizni ulashing."),
-                               F.data == "balance_short")
+    dp.callback_query.register(on_check_subscription, F.data == "check_subscription")
+    dp.callback_query.register(on_buy_vip_balance, F.data == "buy_vip_balance")
+    dp.callback_query.register(on_balance_short, F.data == "balance_short")
     dp.callback_query.register(admin_callback, F.data.in_({"admin_stats", "admin_broadcast"}))
 
-    # One central router avoids fragile exact-text filters on Telegram keyboards.
-    dp.message.register(
-        lambda m: handle_text_message(m, bot),
-        F.text | F.photo | F.video | F.document,
-    )
+    # One central router handles all reply-keyboard text and broadcast media.
+    dp.message.register(on_text_message, F.text | F.photo | F.video | F.document)
 
     app = web.Application()
 
@@ -489,7 +496,10 @@ def main():
         log.info("Webhook configured: %s", url)
 
     dp.startup.register(on_startup)
-    dp.shutdown.register(lambda: bot.session.close())
+    async def on_shutdown():
+        await bot.session.close()
+
+    dp.shutdown.register(on_shutdown)
     web.run_app(app, host=HOST, port=PORT)
 
 
