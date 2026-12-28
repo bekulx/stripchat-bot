@@ -26,7 +26,7 @@ REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@diora_vip").strip()
 VIP_CHANNEL_ID = os.getenv("VIP_CHANNEL_ID", "").strip()
 DB_PATH = os.getenv("DB_PATH", "simple_vip_bot.sqlite3")
 VIP_PRICE_UZS = 60000
-REFERRAL_REWARD_UZS = 1000
+REFERRAL_REWARD_UZS = 2000
 STARS_INVITE_URL = "https://t.me/+bE3wJOIiVc1jZDM6"
 UZS_VIP_INVITE_URL = "https://t.me/+0e3wz6mwQe1mNjYy"
 HELP_USERNAME = "aaaliyeva"
@@ -178,7 +178,7 @@ async def reward_referral(bot: Bot, referred_id: int):
             )
     for uid in (referred_id, referrer_id):
         try:
-            await bot.send_message(uid, "🎉 Referal bonusi: balansingizga +1 000 so‘m qo‘shildi!")
+            await bot.send_message(uid, "🎉 Referal bonusi: balansingizga +2 000 so‘m qo‘shildi!")
         except Exception:
             log.info("Referral notification failed for %s", uid)
 
@@ -288,7 +288,7 @@ async def referral_link(message: Message, bot: Bot):
         "🔗 Sizning referal havolangiz:\n"
         f"https://t.me/{me.username}?start=ref_{message.from_user.id}\n\n"
         "Do‘stingiz havola orqali kirib, @diora_vip kanaliga obuna bo‘lsa, "
-        "ikkalangizga ham 1 000 so‘mdan beriladi."
+        "ikkalangizga ham 2 000 so‘mdan beriladi."
     )
 
 
@@ -313,8 +313,8 @@ async def help_menu(message: Message, bot: Bot):
     if not await require_subscription(message, bot):
         return
     await message.answer(
-        f"ℹ️ Yordam uchun admin bilan bog‘laning: @{HELP_USERNAME}\n"
-        f"https://t.me/{HELP_USERNAME}"
+        f"ℹ️ Yordam uchun admin bilan bog‘laning: "
+        f'<a href="https://t.me/{HELP_USERNAME}">@{HELP_USERNAME}</a>' 
     )
 
 
