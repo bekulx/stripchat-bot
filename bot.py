@@ -386,46 +386,60 @@ async def cancel_command(message: Message):
 
 
 def normalize_button_text(value: str) -> str:
-    # Telegram may send emoji with or without the variation-selector character.
-    return " ".join((value or "").replace("\ufe0f", "").split()).strip()
+    """Normalize Telegram reply-keyboard text, ignoring emoji/punctuation differences."""
+    import unicodedata
+    value = unicodedata.normalize("NFKC", value or "").casefold()
+    # Keep letters and digits only. This removes emoji, variation selectors,
+    # punctuation, and differences in spacing without changing Uzbek letters.
+    return "".join(ch for ch in value if ch.isalnum())
 
 
 async def handle_text_message(message: Message, bot: Bot):
-    """Central text router: resilient to emoji variation-selector differences."""
-    text_value = normalize_button_text(message.text or "")
+    """Central router for all reply-keyboard text messages."""
+    raw = message.text or ""
+    key = normalize_button_text(raw)
     uid = message.from_user.id
+    log.info("Incoming text: user_id=%s text=%r normalized=%r", uid, raw, key)
 
-    # Admin broadcast mode takes priority over menu routing.
-    if uid == ADMIN_ID and ADMIN_ID != 0:
-        with db() as c:
-            mode = c.execute("SELECT value FROM settings WHERE key='broadcast_mode'").fetchone()
-        if text_value == "/cancel":
+    try:
+        # Admin broadcast mode must receive any message (including media).
+        if uid == ADMIN_ID and ADMIN_ID:
             with db() as c:
-                c.execute("DELETE FROM settings WHERE key='broadcast_mode'")
-            await message.answer("Bekor qilindi.")
-            return
-        if mode:
-            await admin_message(message, bot)
-            return
+                mode = c.execute(
+                    "SELECT value FROM settings WHERE key='broadcast_mode'"
+                ).fetchone()
+            if key == "cancel":
+                with db() as c:
+                    c.execute("DELETE FROM settings WHERE key='broadcast_mode'")
+                await message.answer("Bekor qilindi.")
+                return
+            if mode:
+                await admin_message(message, bot)
+                return
 
-    key = text_value.replace("\ufe0f", "")
-    if key == "✅ VIP KANAL ✅".replace("\ufe0f", ""):
-        await vip_menu(message, bot)
-    elif key == "🔗 Referal havola":
-        await referral_link(message, bot)
-    elif key == "💰 Mening balansim":
-        await balance(message, bot)
-    elif key == "📊 Statistika":
-        await statistics(message, bot)
-    elif key == "ℹ️ Yordam".replace("\ufe0f", ""):
-        await help_menu(message, bot)
-    elif uid == ADMIN_ID and ADMIN_ID != 0 and key in {"🛠 ADMIN PANEL", "🛠 Admin panel", "/admin"}:
-        await admin_panel(message)
-    elif text_value.startswith("/"):
-        return
-    else:
-        log.info("Unmatched text from user %s: %r", uid, message.text)
+        routes = {
+            "vipkanal": lambda: vip_menu(message, bot),
+            "referalhavola": lambda: referral_link(message, bot),
+            "meningbalansim": lambda: balance(message, bot),
+            "statistika": lambda: statistics(message, bot),
+            "yordam": lambda: help_menu(message, bot),
+            "adminpanel": lambda: admin_panel(message),
+        }
+        if key in routes:
+            if key == "adminpanel" and (uid != ADMIN_ID or not ADMIN_ID):
+                await message.answer("Bu bo‘lim faqat admin uchun.")
+                return
+            await routes[key]()
+            return
+        if key == "admin" and uid == ADMIN_ID and ADMIN_ID:
+            await admin_panel(message)
+            return
+        if raw.startswith("/"):
+            return
         await message.answer("Menyudagi tugmalardan foydalaning.")
+    except Exception:
+        log.exception("Button handler failed: user_id=%s text=%r", uid, raw)
+        await message.answer("Xatolik yuz berdi. Iltimos, birozdan keyin qayta urinib ko‘ring.")
 
 def main():
     if not BOT_TOKEN:
@@ -453,7 +467,10 @@ def main():
     dp.callback_query.register(admin_callback, F.data.in_({"admin_stats", "admin_broadcast"}))
 
     # One central router avoids fragile exact-text filters on Telegram keyboards.
-    dp.message.register(lambda m: handle_text_message(m, bot), F.text)
+    dp.message.register(
+        lambda m: handle_text_message(m, bot),
+        F.text | F.photo | F.video | F.document,
+    )
 
     app = web.Application()
 
