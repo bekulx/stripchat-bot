@@ -5,690 +5,430 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from aiohttp import web
-from aiogram import BaseMiddleware, Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import CommandStart
 from aiogram.types import (
-    Message, CallbackQuery, ErrorEvent, ReplyKeyboardMarkup, KeyboardButton,
-    InlineKeyboardMarkup, InlineKeyboardButton,
+    Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
+    InlineKeyboardMarkup, InlineKeyboardButton, LabeledPrice, PreCheckoutQuery,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
-# -------------------- Configuration --------------------
-TOKEN = os.getenv('BOT_TOKEN', '').strip()
-ADMINS = {int(x) for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip().isdigit()}
-REQ_CHANNEL = os.getenv('REQUIRED_CHANNEL_ID', '').strip()
-VIP_CHANNEL = os.getenv('VIP_CHANNEL_ID', '').strip()
-DB_PATH = os.getenv('DB_PATH', 'bot.sqlite3')
-TZ = timezone(timedelta(hours=5))  # Uzbekistan time
-REFERRAL_REWARD = 1000
-DAILY_REWARD = 500
-VIP_PRICE = int(os.getenv('VIP_PRICE_UZS', '60000'))
-VIP_DAYS = int(os.getenv('VIP_DAYS', '30'))
-HOST = os.getenv('HOST', '0.0.0.0').strip()
-PORT = int(os.getenv('PORT', '10000'))
-WEBHOOK_PATH = os.getenv('WEBHOOK_PATH', '/webhook/bot').strip() or '/webhook/bot'
-if not WEBHOOK_PATH.startswith('/'):
-    WEBHOOK_PATH = '/' + WEBHOOK_PATH
-WEBHOOK_BASE = (os.getenv('WEBHOOK_URL', '').strip().rstrip('/')
-                or os.getenv('RENDER_EXTERNAL_URL', '').strip().rstrip('/'))
-WEBHOOK_SECRET = os.getenv('WEBHOOK_SECRET_TOKEN', '').strip() or None
+# ---------------- Configuration ----------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
+REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@diora_vip").strip()
+VIP_CHANNEL_ID = os.getenv("VIP_CHANNEL_ID", "").strip()
+DB_PATH = os.getenv("DB_PATH", "simple_vip_bot.sqlite3")
+VIP_PRICE_UZS = 60000
+REFERRAL_REWARD_UZS = 1000
+STARS_INVITE_URL = "https://t.me/+bE3wJOIiVc1jZDM6"
+UZS_VIP_INVITE_URL = "https://t.me/+0e3wz6mwQe1mNjYy"
+HELP_USERNAME = "aaaliyeva"
+TZ = timezone(timedelta(hours=5))
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook").strip() or "/webhook"
+if not WEBHOOK_PATH.startswith("/"):
+    WEBHOOK_PATH = "/" + WEBHOOK_PATH
+WEBHOOK_BASE = (
+    os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+    or os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+)
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET_TOKEN", "").strip() or None
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "10000"))
 
-# Referral level rewards.
-LEVELS = [('Bronze', 0, 0), ('Silver', 5, 2000), ('Gold', 15, 5000),
-          ('Platinum', 30, 10000), ('Diamond', 50, 20000)]
 logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("simple-vip-bot")
 
 
 def now():
     return datetime.now(TZ)
 
 
-def ts():
-    return now().isoformat()
-
-
 def db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA foreign_keys=ON')
-    conn.execute('PRAGMA busy_timeout=30000')
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def init_db():
     with db() as c:
-        c.execute('PRAGMA journal_mode=WAL')
-        c.executescript('''
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript("""
         CREATE TABLE IF NOT EXISTS users(
-          id INTEGER PRIMARY KEY, username TEXT, name TEXT, referrer INTEGER,
-          balance INTEGER NOT NULL DEFAULT 0, refs INTEGER NOT NULL DEFAULT 0,
-          level TEXT NOT NULL DEFAULT 'Bronze', streak INTEGER NOT NULL DEFAULT 0,
-          daily TEXT, spin TEXT, box TEXT, vip_until TEXT, grace TEXT,
-          vip TEXT NOT NULL DEFAULT 'inactive', is_blocked INTEGER NOT NULL DEFAULT 0
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            full_name TEXT,
+            referrer_id INTEGER,
+            balance INTEGER NOT NULL DEFAULT 0,
+            joined_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS rewards(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
-          amount INTEGER NOT NULL, kind TEXT NOT NULL, note TEXT DEFAULT '', at TEXT NOT NULL
+        CREATE TABLE IF NOT EXISTS referrals(
+            referred_id INTEGER PRIMARY KEY,
+            referrer_id INTEGER NOT NULL,
+            rewarded_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS referrals(new_id INTEGER PRIMARY KEY, referrer INTEGER NOT NULL, at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS level_awards(user_id INTEGER, level TEXT, PRIMARY KEY(user_id,level));
-        CREATE TABLE IF NOT EXISTS admin_state(admin_id INTEGER PRIMARY KEY, action TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS blocked_users(user_id INTEGER PRIMARY KEY, admin_id INTEGER, reason TEXT, at TEXT);
-        CREATE TABLE IF NOT EXISTS admin_inbox(admin_id INTEGER, message_id INTEGER, user_id INTEGER NOT NULL,
-          PRIMARY KEY(admin_id,message_id));
-        CREATE TABLE IF NOT EXISTS vip_purchase_requests(user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, at TEXT NOT NULL,
-          PRIMARY KEY(user_id,message_id));
-        CREATE TABLE IF NOT EXISTS weekly(week TEXT PRIMARY KEY, user_id INTEGER, amount INTEGER);
-        CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, title TEXT, description TEXT, reward INTEGER, active INTEGER DEFAULT 1);
-        CREATE TABLE IF NOT EXISTS pending(user_id INTEGER PRIMARY KEY, task_id INTEGER);
-        CREATE TABLE IF NOT EXISTS submissions(task_id INTEGER, user_id INTEGER, proof TEXT, status TEXT DEFAULT 'pending', PRIMARY KEY(task_id,user_id));
-        ''')
-        # Safe migration for databases created by older bot versions.
-        cols = {r['name'] for r in c.execute('PRAGMA table_info(users)').fetchall()}
-        if 'is_blocked' not in cols:
-            c.execute('ALTER TABLE users ADD COLUMN is_blocked INTEGER NOT NULL DEFAULT 0')
+        CREATE TABLE IF NOT EXISTS transactions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """)
 
 
-def get_user(uid):
-    with db() as c:
-        return c.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
-
-
-def add_transaction(uid, amount, kind, note=''):
-    """Atomically change wallet and write a ledger row."""
-    with db() as c:
-        row = c.execute('SELECT balance FROM users WHERE id=?', (uid,)).fetchone()
-        if not row:
-            raise ValueError('Foydalanuvchi topilmadi')
-        new_balance = row['balance'] + int(amount)
-        if new_balance < 0:
-            raise ValueError('Balans yetarli emas')
-        c.execute('UPDATE users SET balance=? WHERE id=?', (new_balance, uid))
-        c.execute('INSERT INTO rewards(user_id,amount,kind,note,at) VALUES(?,?,?,?,?)',
-                  (uid, int(amount), kind, note, ts()))
-        return row['balance'], new_balance
-
-
-
-def get_level(refs):
-    return [x for x in LEVELS if refs >= x[1]][-1]
-
-
-def keyboard(uid=None):
+def main_keyboard(user_id=None):
     rows = [
-        [KeyboardButton(text='👤 Profil'), KeyboardButton(text='💰 Balans')],
-        [KeyboardButton(text='🎁 Kunlik bonus')],
-        [KeyboardButton(text='🟩 VIP obuna'), KeyboardButton(text='📊 Statistika')],
-        [KeyboardButton(text='🔗 Referal havola'), KeyboardButton(text='🧾 Pul tarixi')],
-        [KeyboardButton(text='ℹ️ Yordam')],
+        [KeyboardButton(text="✅ VIP KANAL ✅")],
+        [KeyboardButton(text="🔗 Referal havola"), KeyboardButton(text="💰 Mening balansim")],
+        [KeyboardButton(text="📊 Statistika"), KeyboardButton(text="ℹ️ Yordam")],
     ]
-    if uid in ADMINS:
-        rows.append([KeyboardButton(text='🛠 ADMIN PANEL')])
+    if user_id == ADMIN_ID and ADMIN_ID != 0:
+        rows.append([KeyboardButton(text="🛠 Admin panel")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
-async def is_member(bot, uid):
-    if not REQ_CHANNEL:
+def subscription_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 @diora_vip kanaliga obuna bo‘lish",
+                              url="https://t.me/diora_vip")],
+        [InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_subscription")],
+    ])
+
+
+def user_row(user_id):
+    with db() as c:
+        return c.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+
+
+async def is_subscribed(bot: Bot, user_id: int) -> bool:
+    if not REQUIRED_CHANNEL:
         return True
     try:
-        return (await bot.get_chat_member(REQ_CHANNEL, uid)).status in ('member', 'administrator', 'creator')
+        member = await bot.get_chat_member(REQUIRED_CHANNEL, user_id)
+        return member.status in ("member", "administrator", "creator")
     except Exception:
-        logging.exception('Channel membership check failed')
+        log.exception("Subscription check failed for user %s", user_id)
         return False
 
 
-async def notify(bot, uid, text):
-    try:
-        await bot.send_message(uid, text)
-    except Exception:
-        logging.info('Notification could not be delivered to %s', uid)
+async def require_subscription(message: Message, bot: Bot) -> bool:
+    if await is_subscribed(bot, message.from_user.id):
+        return True
+    await message.answer(
+        "Botdan foydalanish uchun avval @diora_vip kanaliga obuna bo‘ling.",
+        reply_markup=subscription_keyboard(),
+    )
+    return False
 
 
-async def level_up(bot, uid):
+async def add_user(message: Message, referrer_id=None):
+    uid = message.from_user.id
     with db() as c:
-        u = c.execute('SELECT refs,level FROM users WHERE id=?', (uid,)).fetchone()
-        if not u:
-            return
-        old_idx = next(i for i, x in enumerate(LEVELS) if x[0] == u['level'])
-        new_level = get_level(u['refs'])
-        new_idx = next(i for i, x in enumerate(LEVELS) if x[0] == new_level[0])
-        if new_idx <= old_idx:
-            return
-        c.execute('UPDATE users SET level=? WHERE id=?', (new_level[0], uid))
-        for lv, _, bonus in LEVELS[old_idx + 1:new_idx + 1]:
-            if bonus and not c.execute('SELECT 1 FROM level_awards WHERE user_id=? AND level=?', (uid, lv)).fetchone():
-                c.execute('INSERT INTO level_awards VALUES(?,?)', (uid, lv))
-                c.execute('UPDATE users SET balance=balance+? WHERE id=?', (bonus, uid))
-                c.execute('INSERT INTO rewards(user_id,amount,kind,note,at) VALUES(?,?,?,?,?)', (uid, bonus, 'level', lv, ts()))
-    await notify(bot, uid, f'🏅 Yangi daraja: {new_level[0]}! Daraja bonusi balansingizga qo‘shildi.')
+        existing = c.execute("SELECT user_id FROM users WHERE user_id=?", (uid,)).fetchone()
+        if existing:
+            c.execute("UPDATE users SET username=?, full_name=? WHERE user_id=?",
+                      (message.from_user.username, message.from_user.full_name, uid))
+            return False
+        if referrer_id == uid or not referrer_id:
+            referrer_id = None
+        if referrer_id and not c.execute(
+            "SELECT user_id FROM users WHERE user_id=?", (referrer_id,)
+        ).fetchone():
+            referrer_id = None
+        c.execute(
+            "INSERT INTO users(user_id,username,full_name,referrer_id,joined_at) VALUES(?,?,?,?,?)",
+            (uid, message.from_user.username, message.from_user.full_name,
+             referrer_id, now().isoformat()),
+        )
+    return True
 
 
-async def verify_referral(bot, uid):
-    if not await is_member(bot, uid):
-        return
+async def reward_referral(bot: Bot, referred_id: int):
+    """Pay both users once, only after the referred user joins the required channel."""
     with db() as c:
-        u = c.execute('SELECT referrer FROM users WHERE id=?', (uid,)).fetchone()
-        if not u or not u['referrer'] or u['referrer'] == uid:
+        u = c.execute("SELECT referrer_id FROM users WHERE user_id=?", (referred_id,)).fetchone()
+        if not u or not u["referrer_id"]:
             return
-        ref = u['referrer']
-        # Unique new_id plus INSERT OR IGNORE makes referral rewards one-time under concurrent updates.
-        if not c.execute('SELECT 1 FROM users WHERE id=?', (ref,)).fetchone():
+        referrer_id = u["referrer_id"]
+        if c.execute("SELECT 1 FROM referrals WHERE referred_id=?", (referred_id,)).fetchone():
             return
-        inserted = c.execute('INSERT OR IGNORE INTO referrals(new_id,referrer,at) VALUES(?,?,?)',
-                              (uid, ref, ts())).rowcount
-        if not inserted:
+        if not c.execute("SELECT 1 FROM users WHERE user_id=?", (referrer_id,)).fetchone():
             return
-        for target, note in ((uid, f'Taklif qilgan ID: {ref}'), (ref, f'Taklif qilingan ID: {uid}')):
-            c.execute('UPDATE users SET balance=balance+? WHERE id=?', (REFERRAL_REWARD, target))
-            c.execute('INSERT INTO rewards(user_id,amount,kind,note,at) VALUES(?,?,?,?,?)',
-                      (target, REFERRAL_REWARD, 'referral', note, ts()))
-        c.execute('UPDATE users SET refs=refs+1 WHERE id=?', (ref,))
-    await level_up(bot, ref)
-    await notify(bot, uid, '🎉 Referal bonusi: +1 000 so‘m balansingizga qo‘shildi!')
-    await notify(bot, ref, '🎉 Do‘stingiz qo‘shildi. Referal bonusi: +1 000 so‘m!')
-
-
-async def start(m: Message, bot: Bot):
-    existing = get_user(m.from_user.id)
-    if existing and existing['is_blocked']:
-        return await m.answer('⛔ Botdan foydalanishingiz admin tomonidan cheklangan.')
-    ref = None
-    args = (m.text or '').split(maxsplit=1)
-    if len(args) > 1 and args[1].startswith('ref_'):
+        c.execute("INSERT INTO referrals(referred_id,referrer_id,rewarded_at) VALUES(?,?,?)",
+                  (referred_id, referrer_id, now().isoformat()))
+        for uid in (referred_id, referrer_id):
+            c.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                      (REFERRAL_REWARD_UZS, uid))
+            c.execute(
+                "INSERT INTO transactions(user_id,amount,reason,created_at) VALUES(?,?,?,?)",
+                (uid, REFERRAL_REWARD_UZS, "Referal bonusi", now().isoformat()),
+            )
+    for uid in (referred_id, referrer_id):
         try:
-            candidate = int(args[1][4:])
-            if candidate != m.from_user.id and get_user(candidate):
-                ref = candidate
+            await bot.send_message(uid, "🎉 Referal bonusi: balansingizga +1 000 so‘m qo‘shildi!")
+        except Exception:
+            log.info("Referral notification failed for %s", uid)
+
+
+async def start(message: Message, bot: Bot):
+    referrer_id = None
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[1].startswith("ref_"):
+        try:
+            referrer_id = int(parts[1][4:])
         except ValueError:
-            pass
-    with db() as c:
-        if not c.execute('SELECT 1 FROM users WHERE id=?', (m.from_user.id,)).fetchone():
-            c.execute('INSERT INTO users(id,username,name,referrer) VALUES(?,?,?,?)',
-                      (m.from_user.id, m.from_user.username, m.from_user.full_name, ref))
-        else:
-            c.execute('UPDATE users SET username=?,name=? WHERE id=?',
-                      (m.from_user.username, m.from_user.full_name, m.from_user.id))
-    if await is_member(bot, m.from_user.id):
-        await verify_referral(bot, m.from_user.id)
-        await m.answer('Xush kelibsiz!', reply_markup=keyboard(m.from_user.id))
-    else:
-        url = ('https://t.me/' + REQ_CHANNEL.lstrip('@')) if REQ_CHANNEL.startswith('@') else 'https://t.me/'
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text='📢 Kanalga obuna bo‘lish', url=url)],
-            [InlineKeyboardButton(text='✅ Obunani tekshirish', callback_data='check')],
-        ])
-        await m.answer('Avval majburiy kanalga obuna bo‘ling.', reply_markup=kb)
-
-
-async def check_subscription(q: CallbackQuery, bot: Bot):
-    if await is_member(bot, q.from_user.id):
-        await verify_referral(bot, q.from_user.id)
-        await q.message.answer('Obuna tasdiqlandi!', reply_markup=keyboard(q.from_user.id))
-        await q.answer('Tasdiqlandi')
-    else:
-        await q.answer('Hali kanalga obuna bo‘lmagansiz.', show_alert=True)
-
-
-async def profile(m: Message):
-    u = get_user(m.from_user.id)
-    if not u:
-        return await m.answer('Avval /start bosing.')
-    next_level = next((x for x in LEVELS if x[1] > u['refs']), None)
-    await m.answer(
-        f"👤 <b>Profil</b>\nID: <code>{u['id']}</code>\nDaraja: {u['level']}\n"
-        f"Referallar: {u['refs']}\nKunlik ketma-ketlik: {u['streak']} kun\n"
-        f"Balans: <b>{u['balance']:,} so‘m</b>\nVIP: {u['vip']}\n"
-        f"VIP tugashi: {u['vip_until'] or '—'}\n" +
-        (f"Keyingi daraja: {next_level[0]} ({next_level[1]-u['refs']} ta referal qoldi)" if next_level else 'Eng yuqori daraja!')
+            referrer_id = None
+    await add_user(message, referrer_id)
+    if not await require_subscription(message, bot):
+        return
+    await reward_referral(bot, message.from_user.id)
+    await message.answer(
+        "Assalomu alaykum! VIP kanalga kirish yoki referal orqali balans yig‘ishni tanlang.",
+        reply_markup=main_keyboard(message.from_user.id),
     )
 
 
-async def balance(m: Message):
-    u = get_user(m.from_user.id)
-    await m.answer(f"💰 Balansingiz: <b>{u['balance']:,} so‘m</b>" if u else 'Avval /start bosing.')
+async def check_subscription_callback(call: CallbackQuery, bot: Bot):
+    if await is_subscribed(bot, call.from_user.id):
+        await reward_referral(bot, call.from_user.id)
+        await call.message.answer("✅ Obuna tasdiqlandi. Botdan foydalanishingiz mumkin.",
+                                  reply_markup=main_keyboard(call.from_user.id))
+        await call.answer("Tasdiqlandi")
+    else:
+        await call.answer("Avval @diora_vip kanaliga obuna bo‘ling.", show_alert=True)
 
 
-async def daily(m: Message, bot: Bot):
-    uid = m.from_user.id
-    today = now().date()
-    with db() as c:
-        u = c.execute('SELECT daily,streak FROM users WHERE id=?', (uid,)).fetchone()
-        if not u:
-            return await m.answer('Avval /start bosing.')
-        last = datetime.fromisoformat(u['daily']) if u['daily'] else None
-        if last and last.date() == today:
-            return await m.answer('Bugungi +500 so‘m bonusni oldingiz. Ertaga yana keling!')
-        streak = u['streak'] + 1 if last and last.date() == today - timedelta(days=1) else 1
-        c.execute('UPDATE users SET streak=?,daily=?,balance=balance+? WHERE id=?',
-                  (streak, ts(), DAILY_REWARD, uid))
-        c.execute('INSERT INTO rewards(user_id,amount,kind,note,at) VALUES(?,?,?,?,?)',
-                  (uid, DAILY_REWARD, 'daily', f'{streak}-kun', ts()))
-    await m.answer('🎁 Kunlik bonus: <b>+500 so‘m</b>!')
-    await notify(bot, uid, '💰 500 so‘m kunlik bonusingiz balansga qo‘shildi.')
+async def vip_menu(message: Message, bot: Bot):
+    if not await require_subscription(message, bot):
+        return
+    row = user_row(message.from_user.id)
+    balance = row["balance"] if row else 0
+    text = (
+        "✅ <b>VIP KANAL</b>\n\n"
+        "1️⃣ <b>Telegram Stars</b>\n"
+        "Narxi: 399 Stars. Tayyor to‘lovli taklif havolasi orqali kirasiz.\n\n"
+        "2️⃣ <b>Referal balansi</b>\n"
+        f"Narxi: {VIP_PRICE_UZS:,} so‘m.\n"
+        f"Balansingiz: {balance:,} so‘m."
+    )
+    buttons = [
+        [InlineKeyboardButton(text="⭐ 399 Stars orqali kirish", url=STARS_INVITE_URL)],
+    ]
+    if balance >= VIP_PRICE_UZS:
+        buttons.append([InlineKeyboardButton(text="💰 60 000 so‘mga VIP olish",
+                                             callback_data="buy_vip_balance")])
+    else:
+        buttons.append([InlineKeyboardButton(
+            text=f"🔒 Yana {VIP_PRICE_UZS - balance:,} so‘m yig‘ish kerak",
+            callback_data="balance_short",
+        )])
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
-async def ref_link(m: Message, bot: Bot):
-    me = await bot.get_me()
-    await m.answer(f"🔗 https://t.me/{me.username}?start=ref_{m.from_user.id}\nHar bir tasdiqlangan taklif uchun sizga va do‘stingizga 1 000 so‘mdan beriladi.")
-
-
-async def public_stats(m: Message):
-    with db() as c:
-        users = c.execute('SELECT COUNT(*) n FROM users').fetchone()['n']
-        refs = c.execute('SELECT COUNT(*) n FROM referrals').fetchone()['n']
-        paid = c.execute("SELECT COALESCE(SUM(amount),0) n FROM rewards WHERE amount>0").fetchone()['n']
-        vip = c.execute("SELECT COUNT(*) n FROM users WHERE vip='active' AND vip_until>?", (ts(),)).fetchone()['n']
-    await m.answer(f'📊 <b>Umumiy statistika</b>\n👥 Foydalanuvchilar: {users:,}\n🔗 Tasdiqlangan referallar: {refs:,}\n🎁 Tarqatilgan mukofotlar: {paid:,} so‘m\n🟩 Faol VIP obunalar: {vip:,}')
-
-
-async def history(m: Message):
-    with db() as c:
-        rows = c.execute('SELECT amount,kind,note,at FROM rewards WHERE user_id=? ORDER BY id DESC LIMIT 15', (m.from_user.id,)).fetchall()
-    if not rows:
-        return await m.answer('Hozircha pul operatsiyalari mavjud emas.')
-    labels = {'referral':'Referal bonusi','daily':'Kunlik bonus','level':'Referal darajasi','admin':'Admin o‘zgarishi','vip':'VIP xaridi','weekly_top1':'Haftalik mukofot'}
-    lines = []
-    for r in rows:
-        sign = '+' if r['amount'] > 0 else ''
-        lines.append(f"{r['at'][:16].replace('T',' ')} | {labels.get(r['kind'],r['kind'])} | {sign}{r['amount']:,} so‘m" + (f" | {r['note']}" if r['note'] else ''))
-    await m.answer('🧾 <b>Oxirgi 15 ta pul operatsiyasi</b>\n' + '\n'.join(lines))
-
-
-async def vip(m: Message, bot: Bot):
-    u = get_user(m.from_user.id)
-    if not u:
-        return await m.answer('Avval /start bosing.')
-    if not VIP_CHANNEL:
-        return await m.answer('VIP kanal sozlanmagan. Admin bilan bog‘laning.')
-    if u['vip'] == 'active' and u['vip_until'] and datetime.fromisoformat(u['vip_until']) > now():
-        return await m.answer(f"🟩 VIP obunangiz faol. Tugash vaqti: {u['vip_until']}")
-    if u['balance'] < VIP_PRICE:
-        return await m.answer(f"🟩 <b>VIP obuna — {VIP_DAYS} kun</b>\nNarxi: {VIP_PRICE:,} so‘m\nBalansingiz: {u['balance']:,} so‘m\nYana {VIP_PRICE-u['balance']:,} so‘m yig‘ishingiz kerak.")
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f'✅ {VIP_PRICE:,} so‘mga xarid qilish', callback_data='vip:buy')],
-        [InlineKeyboardButton(text='❌ Bekor qilish', callback_data='vip:cancel')],
-    ])
-    await m.answer(f"🟩 <b>VIP obuna — {VIP_DAYS} kun</b>\nNarxi: {VIP_PRICE:,} so‘m\nBalansingiz: {u['balance']:,} so‘m\nXaridni tasdiqlaysizmi?", reply_markup=kb)
-
-
-async def vip_callback(q: CallbackQuery, bot: Bot):
-    if q.data == 'vip:cancel':
-        await q.answer('Bekor qilindi')
-        return await q.message.edit_text('VIP xaridi bekor qilindi.')
-    uid = q.from_user.id
-    if not VIP_CHANNEL:
-        return await q.answer('VIP kanal sozlanmagan.', show_alert=True)
-    # Create the invite first: if Telegram rejects it, no money is deducted.
+async def buy_vip_balance(call: CallbackQuery, bot: Bot):
+    if not await is_subscribed(bot, call.from_user.id):
+        await call.answer("Avval @diora_vip kanaliga obuna bo‘ling.", show_alert=True)
+        return
+    if not VIP_CHANNEL_ID:
+        await call.answer("VIP_CHANNEL_ID sozlanmagan. Admin bilan bog‘laning.", show_alert=True)
+        return
     try:
         invite = await bot.create_chat_invite_link(
-            VIP_CHANNEL, member_limit=1,
-            expire_date=int((now() + timedelta(hours=1)).timestamp()))
+            chat_id=VIP_CHANNEL_ID,
+            member_limit=1,
+            expire_date=int((now() + timedelta(hours=1)).timestamp()),
+        )
     except Exception:
-        logging.exception('VIP invite creation failed')
-        return await q.answer('VIP havolasini yaratib bo‘lmadi. Admin bilan bog‘laning.', show_alert=True)
+        log.exception("Could not create VIP invite")
+        await call.answer("VIP havolasini yaratib bo‘lmadi. Admin bilan bog‘laning.", show_alert=True)
+        return
 
-    try:
-        with db() as c:
-            # A callback message can only be purchased once, preventing double taps/charges.
-            inserted = c.execute(
-                'INSERT OR IGNORE INTO vip_purchase_requests(user_id,message_id,at) VALUES(?,?,?)',
-                (uid, q.message.message_id, ts())).rowcount
-            if not inserted:
-                return await q.answer('Bu xarid allaqachon bajarilgan.', show_alert=True)
-            row = c.execute('SELECT balance,vip_until FROM users WHERE id=?', (uid,)).fetchone()
-            if not row or row['balance'] < VIP_PRICE:
-                c.execute('DELETE FROM vip_purchase_requests WHERE user_id=? AND message_id=?',
-                          (uid, q.message.message_id))
-                return await q.answer('Balans yetarli emas.', show_alert=True)
-            old_until = datetime.fromisoformat(row['vip_until']) if row['vip_until'] else now()
-            start_at = max(old_until, now())
-            until = start_at + timedelta(days=VIP_DAYS)
-            c.execute('UPDATE users SET balance=balance-?,vip="active",vip_until=?,grace=NULL WHERE id=?',
-                      (VIP_PRICE, until.isoformat(), uid))
-            c.execute('INSERT INTO rewards(user_id,amount,kind,note,at) VALUES(?,?,?,?,?)',
-                      (uid, -VIP_PRICE, 'vip', f'{VIP_DAYS} kun', ts()))
-        await q.message.edit_text(
-            f'✅ VIP faollashtirildi!\nAmal qilish muddati: {until.isoformat()}\n'
-            f'Kanalga kirish havolasi:\n{invite.invite_link}', reply_markup=None)
-        await notify(bot, uid, f'🟩 VIP obunangiz {VIP_DAYS} kunga faollashtirildi. Balansdan {VIP_PRICE:,} so‘m yechildi.')
-        await q.answer('VIP faollashtirildi')
-    except Exception:
-        logging.exception('VIP purchase failed')
-        await q.answer('VIP xaridida xatolik. Admin bilan bog‘laning.', show_alert=True)
-
-
-async def help_button(m: Message):
-    await m.answer('ℹ️ Yordam xizmati\nSavolingiz yoki muammoingizni shu yerga xabar qilib yuboring. Xabaringiz adminga yetkaziladi. Bekor qilish: /cancelhelp')
     with db() as c:
-        c.execute('INSERT OR REPLACE INTO admin_state(admin_id,action) VALUES(?,?)', (-m.from_user.id, 'help'))
+        row = c.execute("SELECT balance FROM users WHERE user_id=?", (call.from_user.id,)).fetchone()
+        if not row or row["balance"] < VIP_PRICE_UZS:
+            await call.answer("Balans yetarli emas.", show_alert=True)
+            return
+        c.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
+                  (VIP_PRICE_UZS, call.from_user.id))
+        c.execute("INSERT INTO transactions(user_id,amount,reason,created_at) VALUES(?,?,?,?)",
+                  (call.from_user.id, -VIP_PRICE_UZS, "VIP kanal xaridi", now().isoformat()))
+    await call.message.answer(
+        "✅ To‘lov muvaffaqiyatli! VIP kanalga kirish havolangiz (1 marta ishlaydi):\n"
+        f"{invite.invite_link}"
+    )
+    await call.answer("VIP faollashtirildi")
 
 
-async def help_message(m: Message, bot: Bot):
-    state_id = -m.from_user.id
+async def balance(message: Message, bot: Bot):
+    if not await require_subscription(message, bot):
+        return
+    row = user_row(message.from_user.id)
+    amount = row["balance"] if row else 0
+    await message.answer(f"💰 Balansingiz: <b>{amount:,} so‘m</b>")
+
+
+async def referral_link(message: Message, bot: Bot):
+    if not await require_subscription(message, bot):
+        return
+    me = await bot.get_me()
+    await message.answer(
+        "🔗 Sizning referal havolangiz:\n"
+        f"https://t.me/{me.username}?start=ref_{message.from_user.id}\n\n"
+        "Do‘stingiz havola orqali kirib, @diora_vip kanaliga obuna bo‘lsa, "
+        "ikkalangizga ham 1 000 so‘mdan beriladi."
+    )
+
+
+async def statistics(message: Message, bot: Bot):
+    if not await require_subscription(message, bot):
+        return
     with db() as c:
-        state = c.execute('SELECT action FROM admin_state WHERE admin_id=?', (state_id,)).fetchone()
-    if not state or state['action'] != 'help':
-        await m.answer('Kerakli bo‘limni pastdagi menyudan tanlang.', reply_markup=keyboard(m.from_user.id))
-        return True
-    if m.text and m.text.startswith('/cancelhelp'):
-        with db() as c: c.execute('DELETE FROM admin_state WHERE admin_id=?', (state_id,))
-        await m.answer('Yordam xabari bekor qilindi.', reply_markup=keyboard(m.from_user.id))
-        return True
-    delivered = 0
-    for aid in ADMINS:
-        try:
-            header = await bot.send_message(aid, f'📩 <b>Yangi yordam xabari</b>\nFoydalanuvchi: {m.from_user.full_name}\nUsername: @{m.from_user.username or "yo‘q"}\nID: <code>{m.from_user.id}</code>\n\nJavob berish uchun shu xabarga Reply qiling.')
-            copied = await bot.copy_message(aid, m.chat.id, m.message_id, reply_to_message_id=header.message_id)
-            with db() as c:
-                c.execute('INSERT OR REPLACE INTO admin_inbox(admin_id,message_id,user_id) VALUES(?,?,?)',
-                          (aid, copied.message_id, m.from_user.id))
-            delivered += 1
-        except Exception:
-            logging.exception('Could not forward help message to admin %s', aid)
-    with db() as c: c.execute('DELETE FROM admin_state WHERE admin_id=?', (state_id,))
-    await m.answer('✅ Xabaringiz adminga yuborildi.' if delivered else 'Hozircha adminga yetkazib bo‘lmadi. Keyinroq urinib ko‘ring.', reply_markup=keyboard(m.from_user.id))
-    return True
+        users = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+        referrals = c.execute("SELECT COUNT(*) n FROM referrals").fetchone()["n"]
+        distributed = c.execute(
+            "SELECT COALESCE(SUM(amount),0) n FROM transactions WHERE amount>0"
+        ).fetchone()["n"]
+    await message.answer(
+        "📊 <b>Umumiy statistika</b>\n"
+        f"👥 Foydalanuvchilar: {users:,}\n"
+        f"🔗 Tasdiqlangan referallar: {referrals:,}\n"
+        f"🎁 Tarqatilgan bonuslar: {distributed:,} so‘m"
+    )
 
 
-async def admin_reply(m: Message, bot: Bot):
-    if m.from_user.id not in ADMINS or not m.reply_to_message:
-        return False
-    with db() as c:
-        row = c.execute('SELECT user_id FROM admin_inbox WHERE admin_id=? AND message_id=?',
-                        (m.from_user.id, m.reply_to_message.message_id)).fetchone()
-    if not row:
-        return await admin_text(m, bot)
-    uid = row['user_id']
-    try:
-        await bot.send_message(uid, '💬 <b>Admin javobi:</b>')
-        await bot.copy_message(uid, m.chat.id, m.message_id)
-        await m.answer(f'✅ Javob {uid} foydalanuvchiga yuborildi.')
-    except Exception:
-        logging.exception('Admin reply delivery failed')
-        await m.answer('Javob yuborilmadi. Foydalanuvchi botni bloklagan bo‘lishi mumkin.')
-    return True
+async def help_menu(message: Message, bot: Bot):
+    if not await require_subscription(message, bot):
+        return
+    await message.answer(
+        f"ℹ️ Yordam uchun admin bilan bog‘laning: @{HELP_USERNAME}\n"
+        f"https://t.me/{HELP_USERNAME}"
+    )
 
 
-# -------------------- Admin panel --------------------
-def admin_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text='📊 Statistika', callback_data='ap:stats'), InlineKeyboardButton(text='👥 Foydalanuvchilar', callback_data='ap:users')],
-        [InlineKeyboardButton(text='🔎 ID bo‘yicha profil', callback_data='ap:find'), InlineKeyboardButton(text='💰 Balans qo‘shish/ayirish', callback_data='ap:balance')],
-        [InlineKeyboardButton(text='✉️ Foydalanuvchiga xabar', callback_data='ap:message'), InlineKeyboardButton(text='🚫 Bloklash/ochish', callback_data='ap:block')],
-        [InlineKeyboardButton(text='🟩 VIP nazorati', callback_data='ap:vip')],
+async def admin_panel(message: Message):
+    if message.from_user.id != ADMIN_ID or ADMIN_ID == 0:
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Reklama yuborish", callback_data="admin_broadcast")],
+        [InlineKeyboardButton(text="📊 Umumiy statistika", callback_data="admin_stats")],
     ])
+    await message.answer("🛠 <b>Admin panel</b>", reply_markup=kb)
 
 
-async def admin_state_set(q: CallbackQuery, action: str, prompt: str):
-    with db() as c: c.execute('INSERT OR REPLACE INTO admin_state(admin_id,action) VALUES(?,?)', (q.from_user.id, action))
-    await q.message.answer(prompt + '\nBekor qilish: /canceladmin')
-
-
-async def admin_callback(q: CallbackQuery, bot: Bot):
-    if q.from_user.id not in ADMINS:
-        return await q.answer('Ruxsat yo‘q', show_alert=True)
-    key = q.data.split(':', 1)[1]
-    await q.answer()
-    if key == 'stats':
-        await public_stats(q.message)
-    elif key == 'users':
+async def admin_callback(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID or ADMIN_ID == 0:
+        await call.answer("Ruxsat yo‘q.", show_alert=True)
+        return
+    if call.data == "admin_stats":
         with db() as c:
-            rows = c.execute('SELECT id,name,username,balance,refs,vip,is_blocked FROM users ORDER BY id DESC LIMIT 25').fetchall()
-        lines = [f"{r['id']} | {r['name'] or '-'} | @{r['username'] or '-'} | {r['balance']:,} so‘m | ref:{r['refs']} | VIP:{r['vip']} | {'🚫' if r['is_blocked'] else '✅'}" for r in rows]
-        await q.message.answer('👥 <b>Oxirgi 25 foydalanuvchi</b>\n' + ('\n'.join(lines) or 'Hozircha foydalanuvchilar yo‘q.'))
-    elif key == 'find':
-        await admin_state_set(q, 'find', 'Foydalanuvchi Telegram ID sini yuboring:')
-    elif key == 'balance':
-        await admin_state_set(q, 'balance', 'Format: <code>ID +5000 sabab</code> yoki <code>ID -2000 sabab</code>')
-    elif key == 'message':
-        await admin_state_set(q, 'message', 'Format: <code>ID xabar matni</code>')
-    elif key == 'block':
-        await admin_state_set(q, 'block', 'Format: <code>ID block sabab</code> yoki <code>ID unblock</code>')
-    elif key == 'vip':
-        await admin_state_set(q, 'vip', 'VIP profilini ko‘rish uchun foydalanuvchi ID sini yuboring:')
+            users = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+            referrals = c.execute("SELECT COUNT(*) n FROM referrals").fetchone()["n"]
+            balance_sum = c.execute("SELECT COALESCE(SUM(balance),0) n FROM users").fetchone()["n"]
+        await call.message.answer(
+            "📊 <b>Admin statistikasi</b>\n"
+            f"Foydalanuvchilar: {users:,}\n"
+            f"Tasdiqlangan referallar: {referrals:,}\n"
+            f"Foydalanuvchilar balanslari jami: {balance_sum:,} so‘m"
+        )
+        await call.answer()
+    elif call.data == "admin_broadcast":
+        with db() as c:
+            c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('broadcast_mode',?)",
+                      (str(call.from_user.id),))
+        await call.message.answer("Reklama matnini yuboring. Bekor qilish: /cancel")
+        await call.answer()
 
 
-async def admin_text(m: Message, bot: Bot):
-    if m.from_user.id not in ADMINS:
-        return False
+async def admin_message(message: Message, bot: Bot):
+    if message.from_user.id != ADMIN_ID or ADMIN_ID == 0:
+        return
+    if message.text == "/cancel":
+        with db() as c:
+            c.execute("DELETE FROM settings WHERE key='broadcast_mode'")
+        await message.answer("Bekor qilindi.")
+        return
     with db() as c:
-        state = c.execute('SELECT action FROM admin_state WHERE admin_id=?', (m.from_user.id,)).fetchone()
-    if not state:
-        await m.answer('Admin paneldagi bo‘limlardan foydalaning.', reply_markup=admin_kb())
-        return True
-    action = state['action']
-    value = (m.text or '').strip()
-    if value.startswith('/canceladmin'):
-        with db() as c: c.execute('DELETE FROM admin_state WHERE admin_id=?', (m.from_user.id,))
-        await m.answer('Admin amali bekor qilindi.', reply_markup=admin_kb())
-        return True
-    try:
-        if action == 'find':
-            uid = int(value)
-            with db() as c: u = c.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
-            if not u:
-                await m.answer('Foydalanuvchi topilmadi.')
-            else:
-                with db() as c:
-                    total_in = c.execute('SELECT COALESCE(SUM(amount),0) n FROM rewards WHERE user_id=? AND amount>0', (uid,)).fetchone()['n']
-                    total_out = c.execute('SELECT COALESCE(SUM(-amount),0) n FROM rewards WHERE user_id=? AND amount<0', (uid,)).fetchone()['n']
-                    count = c.execute('SELECT COUNT(*) n FROM rewards WHERE user_id=?', (uid,)).fetchone()['n']
-                await m.answer(f"👤 <b>To‘liq profil</b>\nIsm: {u['name'] or '-'}\nUsername: @{u['username'] or '-'}\nID: <code>{uid}</code>\nBalans: {u['balance']:,} so‘m\nReferallar: {u['refs']}\nDaraja: {u['level']}\nKunlik streak: {u['streak']}\nVIP: {u['vip']}\nVIP tugashi: {u['vip_until'] or '-'}\nJami kirim: {total_in:,} so‘m\nJami chiqim: {total_out:,} so‘m\nOperatsiyalar: {count}\nHolat: {'Bloklangan' if u['is_blocked'] else 'Faol'}")
-        elif action == 'balance':
-            parts = value.split(maxsplit=2)
-            uid, delta = int(parts[0]), int(parts[1])
-            reason = parts[2] if len(parts) > 2 else 'Admin panel'
-            before, after = add_transaction(uid, delta, 'admin', reason)
-            await m.answer(f'✅ {uid} balans: {before:,} → {after:,} so‘m')
-            await notify(bot, uid, f'Admin balansingizni {delta:+,} so‘mga o‘zgartirdi. Sabab: {reason}')
-        elif action == 'message':
-            uid_text, msg_text = value.split(maxsplit=1)
-            uid = int(uid_text)
-            if not get_user(uid):
-                await m.answer('Foydalanuvchi topilmadi.')
-            else:
-                await bot.send_message(uid, '📩 <b>Admin xabari:</b>\n' + msg_text)
-                await m.answer(f'✅ Xabar {uid} foydalanuvchiga yuborildi.')
-        elif action == 'block':
-            parts = value.split(maxsplit=2)
-            uid = int(parts[0])
-            mode = parts[1].lower() if len(parts) > 1 else 'block'
-            reason = parts[2] if len(parts) > 2 else 'Admin qarori'
-            with db() as c:
-                if not c.execute('SELECT 1 FROM users WHERE id=?', (uid,)).fetchone():
-                    await m.answer('Foydalanuvchi topilmadi.')
-                elif mode in ('unblock', 'ochish', '0'):
-                    c.execute('UPDATE users SET is_blocked=0 WHERE id=?', (uid,))
-                    c.execute('DELETE FROM blocked_users WHERE user_id=?', (uid,))
-                    await m.answer(f'✅ {uid} blokdan chiqarildi.')
-                else:
-                    c.execute('UPDATE users SET is_blocked=1 WHERE id=?', (uid,))
-                    c.execute('INSERT OR REPLACE INTO blocked_users VALUES(?,?,?,?)', (uid, m.from_user.id, reason, ts()))
-                    await m.answer(f'🚫 {uid} bloklandi.')
-        elif action == 'vip':
-            uid = int(value)
-            u = get_user(uid)
-            await m.answer(f"ID: {uid}\nVIP: {u['vip']}\nTugash vaqti: {u['vip_until'] or '-'}\nBalans: {u['balance']:,} so‘m" if u else 'Foydalanuvchi topilmadi.')
-        with db() as c: c.execute('DELETE FROM admin_state WHERE admin_id=?', (m.from_user.id,))
-    except (ValueError, IndexError):
-        await m.answer('Format noto‘g‘ri. Qayta yuboring yoki /canceladmin bosing.')
-    except Exception:
-        logging.exception('Admin text action failed')
-        await m.answer('Amal bajarilmadi. Ma’lumotlarni tekshirib qayta urinib ko‘ring.')
-    return True
-
-
-async def weekly_award(bot: Bot):
-    week_key = now().strftime('%G-W%V')
-    monday = (now().date() - timedelta(days=now().weekday())).isoformat()
+        mode = c.execute("SELECT value FROM settings WHERE key='broadcast_mode'").fetchone()
+    if not mode:
+        return
     with db() as c:
-        if c.execute('SELECT 1 FROM weekly WHERE week=?', (week_key,)).fetchone():
-            return
-        row = c.execute('''SELECT referrer,COUNT(*) n FROM referrals WHERE substr(at,1,10)>=?
-                           GROUP BY referrer ORDER BY n DESC LIMIT 1''', (monday,)).fetchone()
-        if not row or row['n'] < 10:
-            return
-        c.execute('UPDATE users SET balance=balance+10000 WHERE id=?', (row['referrer'],))
-        c.execute('INSERT INTO rewards(user_id,amount,kind,note,at) VALUES(?,?,?,?,?)', (row['referrer'], 10000, 'weekly_top1', week_key, ts()))
-        c.execute('INSERT INTO weekly VALUES(?,?,?)', (week_key, row['referrer'], 10000))
-    await notify(bot, row['referrer'], '🏆 Haftalik TOP-1! Sizga 10 000 so‘m mukofot berildi.')
-
-
-async def weekly_worker(bot: Bot):
-    while True:
+        recipients = [r["user_id"] for r in c.execute("SELECT user_id FROM users").fetchall()]
+        c.execute("DELETE FROM settings WHERE key='broadcast_mode'")
+    sent = failed = 0
+    for uid in recipients:
         try:
-            # Sunday, near midnight in Uzbekistan time.
-            if now().weekday() == 6 and now().hour == 23 and now().minute >= 59:
-                await weekly_award(bot)
+            await bot.copy_message(uid, message.chat.id, message.message_id)
+            sent += 1
         except Exception:
-            logging.exception('Weekly award error')
-        await asyncio.sleep(30)
+            failed += 1
+        await asyncio.sleep(0.04)
+    await message.answer(f"📢 Reklama yakunlandi.\nYuborildi: {sent}\nYuborilmadi: {failed}")
 
 
-async def vip_expiry_worker(bot: Bot):
-    while True:
-        try:
-            with db() as c:
-                rows = c.execute("SELECT id,vip_until,grace,vip FROM users WHERE vip_until IS NOT NULL AND vip IN ('active','grace')").fetchall()
-            for u in rows:
-                end = datetime.fromisoformat(u['vip_until'])
-                grace = datetime.fromisoformat(u['grace']) if u['grace'] else None
-                if now() >= end and not grace and u['vip'] == 'active':
-                    grace = now() + timedelta(hours=24)
-                    with db() as c: c.execute("UPDATE users SET vip='grace',grace=? WHERE id=?", (grace.isoformat(), u['id']))
-                    await notify(bot, u['id'], '⏰ VIP obunangiz muddati tugadi. 24 soat ichida qayta obuna bo‘lmasangiz, VIP kanalga kirish bekor qilinadi.')
-                elif grace and now() >= grace:
-                    try:
-                        await bot.ban_chat_member(VIP_CHANNEL, u['id'])
-                        await bot.unban_chat_member(VIP_CHANNEL, u['id'], only_if_banned=True)
-                    except Exception:
-                        # Do not mark expired if Telegram did not remove the member;
-                        # keep grace state so the worker retries instead of leaving VIP access active.
-                        logging.exception('Could not remove expired VIP member %s; will retry', u['id'])
-                        continue
-                    with db() as c:
-                        c.execute("UPDATE users SET vip='expired',grace=NULL WHERE id=?", (u['id'],))
-                    await notify(bot, u['id'], 'VIP obunangiz yakunlandi.')
-        except Exception:
-            logging.exception('VIP expiry worker error')
-        await asyncio.sleep(300)
-
-
-class BlockedUserMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        uid = getattr(getattr(event, 'from_user', None), 'id', None)
-        if uid and uid not in ADMINS:
-            u = get_user(uid)
-            if u and u['is_blocked']:
-                try:
-                    if isinstance(event, CallbackQuery):
-                        await event.answer('⛔ Botdan foydalanishingiz cheklangan.', show_alert=True)
-                    else:
-                        await event.answer('⛔ Botdan foydalanishingiz admin tomonidan cheklangan.')
-                except Exception:
-                    pass
-                return None
-        return await handler(event, data)
-
-
-async def cancel_admin(m: Message):
-    if m.from_user.id in ADMINS:
-        with db() as c: c.execute('DELETE FROM admin_state WHERE admin_id=?', (m.from_user.id,))
-        await m.answer('Admin amali bekor qilindi.', reply_markup=admin_kb())
-
-
-async def cancel_help(m: Message):
-    with db() as c: c.execute('DELETE FROM admin_state WHERE admin_id=?', (-m.from_user.id,))
-    await m.answer('Yordam xizmati bekor qilindi.', reply_markup=keyboard(m.from_user.id))
+async def cancel_command(message: Message):
+    with db() as c:
+        c.execute("DELETE FROM settings WHERE key='broadcast_mode'")
+    await message.answer("Bekor qilindi.")
 
 
 def main():
-    if not TOKEN:
-        raise RuntimeError('BOT_TOKEN environment variable kiritilmagan')
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable kiritilmagan")
     if not WEBHOOK_BASE:
-        raise RuntimeError('WEBHOOK_URL yoki RENDER_EXTERNAL_URL kerak')
+        raise RuntimeError("WEBHOOK_URL yoki RENDER_EXTERNAL_URL sozlanmagan")
     init_db()
-    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
-    dp.message.outer_middleware(BlockedUserMiddleware())
-    dp.callback_query.outer_middleware(BlockedUserMiddleware())
-    background = set()
 
-    async def on_startup():
-        for coro in (vip_expiry_worker(bot), weekly_worker(bot)):
-            task = asyncio.create_task(coro)
-            background.add(task)
-            task.add_done_callback(background.discard)
-        url = WEBHOOK_BASE if WEBHOOK_BASE.endswith(WEBHOOK_PATH) else WEBHOOK_BASE + WEBHOOK_PATH
-        await bot.set_webhook(url=url, secret_token=WEBHOOK_SECRET, drop_pending_updates=False)
-        logging.info('Webhook configured: %s', url)
-
-    async def on_shutdown():
-        for task in tuple(background):
-            task.cancel()
-        if background:
-            await asyncio.gather(*background, return_exceptions=True)
-        await bot.session.close()
-
-    dp.startup.register(on_startup)
-    dp.shutdown.register(on_shutdown)
-
-    async def on_error(event: ErrorEvent):
-        logging.exception('Unhandled update error', exc_info=event.exception)
-        update = event.update
-        if update.message:
-            try:
-                await update.message.answer('Xatolik yuz berdi. Iltimos, qayta urinib ko‘ring yoki ℹ️ Yordam bo‘limiga yozing.')
-            except Exception:
-                logging.exception('Could not send error notice to user')
-        elif update.callback_query:
-            try:
-                await update.callback_query.answer('Xatolik yuz berdi. Qayta urinib ko‘ring.', show_alert=True)
-            except Exception:
-                logging.exception('Could not answer failed callback')
-        return True
-
-    dp.errors.register(on_error)
     dp.message.register(start, CommandStart())
-    dp.message.register(cancel_admin, Command('canceladmin'))
-    dp.message.register(cancel_help, Command('cancelhelp'))
-    dp.callback_query.register(lambda q: check_subscription(q, bot), F.data == 'check')
-    dp.callback_query.register(lambda q: vip_callback(q, bot), F.data.startswith('vip:'))
-    dp.callback_query.register(lambda q: admin_callback(q, bot), F.data.startswith('ap:'))
-    dp.message.register(lambda m: admin_reply(m, bot), F.from_user.id.in_(ADMINS) & F.reply_to_message)
+    dp.callback_query.register(
+        lambda call: check_subscription_callback(call, bot),
+        F.data == "check_subscription",
+    )
+    dp.callback_query.register(lambda call: buy_vip_balance(call, bot),
+                               F.data == "buy_vip_balance")
+    dp.callback_query.register(lambda call: call.answer("Balans yetarli emas. Referal havolangizni ulashing."),
+                               F.data == "balance_short")
+    dp.callback_query.register(admin_callback, F.data.in_({"admin_stats", "admin_broadcast"}))
 
-    dp.message.register(profile, F.text == '👤 Profil')
-    dp.message.register(balance, F.text == '💰 Balans')
-    dp.message.register(lambda m: daily(m, bot), F.text == '🎁 Kunlik bonus')
-    # Old keyboard buttons from previous bot versions are intercepted only to refresh the menu.
-    dp.message.register(lambda m: m.answer('Menyu yangilandi.', reply_markup=keyboard(m.from_user.id)),
-                        F.text.in_({'🎡 Omad g‘ildiragi', '🎁 Sirli quti', '🏆 Haftalik TOP', '🌟 Umumiy TOP'}))
-    dp.message.register(lambda m: ref_link(m, bot), F.text == '🔗 Referal havola')
-    dp.message.register(public_stats, F.text == '📊 Statistika')
-    dp.message.register(history, F.text == '🧾 Pul tarixi')
-    dp.message.register(lambda m: vip(m, bot), F.text == '🟩 VIP obuna')
-    dp.message.register(help_button, F.text == 'ℹ️ Yordam')
-    dp.message.register(lambda m: admin_panel(m), F.text == '🛠 ADMIN PANEL')
-    # Stateful free-text handlers are deliberately last so they do not swallow menu buttons.
-    dp.message.register(lambda m: admin_text(m, bot), F.from_user.id.in_(ADMINS) & F.text)
-    dp.message.register(lambda m: help_message(m, bot), ~F.from_user.id.in_(ADMINS))
+    dp.message.register(lambda m: vip_menu(m, bot), F.text == "✅ VIP KANAL ✅")
+    dp.message.register(lambda m: referral_link(m, bot), F.text == "🔗 Referal havola")
+    dp.message.register(lambda m: balance(m, bot), F.text == "💰 Mening balansim")
+    dp.message.register(lambda m: statistics(m, bot), F.text == "📊 Statistika")
+    dp.message.register(lambda m: help_menu(m, bot), F.text == "ℹ️ Yordam")
+    dp.message.register(admin_panel, F.text.in_({"/admin", "🛠 Admin panel"}))
+    dp.message.register(lambda m: admin_message(m, bot), F.from_user.id == ADMIN_ID, F.text)
+    dp.message.register(lambda m: admin_message(m, bot), F.from_user.id == ADMIN_ID)
 
     app = web.Application()
+
     async def health(_request):
-        return web.Response(text='Bot is running', status=200)
-    app.router.add_get('/', health)
-    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(app, path=WEBHOOK_PATH)
+        return web.Response(text="Bot is running", status=200)
+
+    app.router.add_get("/", health)
+    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET).register(
+        app, path=WEBHOOK_PATH
+    )
     setup_application(app, dp, bot=bot)
-    logging.info('HTTP server starting on %s:%s', HOST, PORT)
+
+    async def on_startup():
+        url = WEBHOOK_BASE if WEBHOOK_BASE.endswith(WEBHOOK_PATH) else WEBHOOK_BASE + WEBHOOK_PATH
+        await bot.set_webhook(url=url, secret_token=WEBHOOK_SECRET, drop_pending_updates=False)
+        log.info("Webhook configured: %s", url)
+
+    dp.startup.register(on_startup)
+    dp.shutdown.register(lambda: bot.session.close())
     web.run_app(app, host=HOST, port=PORT)
 
 
-async def admin_panel(m: Message):
-    if m.from_user.id in ADMINS:
-        await m.answer('🛠 <b>ADMIN PANEL</b>\nBo‘limni tanlang:', reply_markup=admin_kb())
-
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
