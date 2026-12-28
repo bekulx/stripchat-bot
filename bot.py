@@ -618,7 +618,7 @@ async def cancel_help(m: Message):
     await m.answer('Yordam xizmati bekor qilindi.', reply_markup=keyboard(m.from_user.id))
 
 
-async def main():
+def main():
     if not TOKEN:
         raise RuntimeError('BOT_TOKEN environment variable kiritilmagan')
     if not WEBHOOK_BASE:
@@ -689,4 +689,4 @@ async def admin_panel(m: Message):
 
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    main()
