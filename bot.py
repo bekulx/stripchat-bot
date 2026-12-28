@@ -384,6 +384,49 @@ async def cancel_command(message: Message):
     await message.answer("Bekor qilindi.")
 
 
+
+def normalize_button_text(value: str) -> str:
+    # Telegram may send emoji with or without the variation-selector character.
+    return " ".join((value or "").replace("\ufe0f", "").split()).strip()
+
+
+async def handle_text_message(message: Message, bot: Bot):
+    """Central text router: resilient to emoji variation-selector differences."""
+    text_value = normalize_button_text(message.text or "")
+    uid = message.from_user.id
+
+    # Admin broadcast mode takes priority over menu routing.
+    if uid == ADMIN_ID and ADMIN_ID != 0:
+        with db() as c:
+            mode = c.execute("SELECT value FROM settings WHERE key='broadcast_mode'").fetchone()
+        if text_value == "/cancel":
+            with db() as c:
+                c.execute("DELETE FROM settings WHERE key='broadcast_mode'")
+            await message.answer("Bekor qilindi.")
+            return
+        if mode:
+            await admin_message(message, bot)
+            return
+
+    key = text_value.replace("\ufe0f", "")
+    if key == "✅ VIP KANAL ✅".replace("\ufe0f", ""):
+        await vip_menu(message, bot)
+    elif key == "🔗 Referal havola":
+        await referral_link(message, bot)
+    elif key == "💰 Mening balansim":
+        await balance(message, bot)
+    elif key == "📊 Statistika":
+        await statistics(message, bot)
+    elif key == "ℹ️ Yordam".replace("\ufe0f", ""):
+        await help_menu(message, bot)
+    elif uid == ADMIN_ID and ADMIN_ID != 0 and key in {"🛠 ADMIN PANEL", "🛠 Admin panel", "/admin"}:
+        await admin_panel(message)
+    elif text_value.startswith("/"):
+        return
+    else:
+        log.info("Unmatched text from user %s: %r", uid, message.text)
+        await message.answer("Menyudagi tugmalardan foydalaning.")
+
 def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable kiritilmagan")
@@ -409,14 +452,8 @@ def main():
                                F.data == "balance_short")
     dp.callback_query.register(admin_callback, F.data.in_({"admin_stats", "admin_broadcast"}))
 
-    dp.message.register(lambda m: vip_menu(m, bot), F.text == "✅ VIP KANAL ✅")
-    dp.message.register(lambda m: referral_link(m, bot), F.text == "🔗 Referal havola")
-    dp.message.register(lambda m: balance(m, bot), F.text == "💰 Mening balansim")
-    dp.message.register(lambda m: statistics(m, bot), F.text == "📊 Statistika")
-    dp.message.register(lambda m: help_menu(m, bot), F.text == "ℹ️ Yordam")
-    dp.message.register(admin_panel, F.text.in_({"/admin", "🛠 Admin panel", "🛠 ADMIN PANEL"}))
-    dp.message.register(lambda m: admin_message(m, bot), F.from_user.id == ADMIN_ID, F.text)
-    dp.message.register(lambda m: admin_message(m, bot), F.from_user.id == ADMIN_ID)
+    # One central router avoids fragile exact-text filters on Telegram keyboards.
+    dp.message.register(lambda m: handle_text_message(m, bot), F.text)
 
     app = web.Application()
 
