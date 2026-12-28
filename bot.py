@@ -391,9 +391,10 @@ async def cancel_command(message: Message):
 def normalize_button_text(value: str) -> str:
     """Normalize Telegram reply-keyboard text, ignoring emoji/punctuation differences."""
     import unicodedata
-    value = unicodedata.normalize("NFKC", value or "").casefold()
-    # Keep letters and digits only. This removes emoji, variation selectors,
-    # punctuation, and differences in spacing without changing Uzbek letters.
+    # U+2139 (ℹ) is classified as a letter and NFKC converts it to "i".
+    # Remove it first so the "ℹ️ Yordam" button normalizes to "yordam".
+    value = (value or "").replace("\u2139", "")
+    value = unicodedata.normalize("NFKC", value).casefold()
     return "".join(ch for ch in value if ch.isalnum())
 
 
