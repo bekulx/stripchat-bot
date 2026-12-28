@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import sqlite3
@@ -195,7 +196,26 @@ async def start(message: Message, bot: Bot):
             referrer_id = int(parts[1][4:])
         except ValueError:
             referrer_id = None
-    await add_user(message, referrer_id)
+    is_new_user = await add_user(message, referrer_id)
+
+    # Notify the administrator only when a user is inserted for the first time.
+    if is_new_user and ADMIN_ID:
+        user = message.from_user
+        full_name = html.escape(user.full_name or "Noma'lum")
+        username = f"@{html.escape(user.username)}" if user.username else "Mavjud emas"
+        joined_at = now().strftime("%d.%m.%Y %H:%M:%S")
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                "🆕 <b>Yangi foydalanuvchi!</b>\n\n"
+                f"👤 Ism: {full_name}\n"
+                f"🆔 ID: <code>{user.id}</code>\n"
+                f"🔗 Username: {username}\n"
+                f"📅 Sana: {joined_at}"
+            )
+        except Exception:
+            log.exception("New-user admin notification failed for user %s", user.id)
+
     if not await require_subscription(message, bot):
         return
     await reward_referral(bot, message.from_user.id)
