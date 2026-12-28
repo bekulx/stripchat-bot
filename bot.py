@@ -86,6 +86,13 @@ def init_db():
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS stars_payments(
+            telegram_charge_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """)
 
 
@@ -214,62 +221,88 @@ async def check_subscription_callback(call: CallbackQuery, bot: Bot):
 async def vip_menu(message: Message, bot: Bot):
     if not await require_subscription(message, bot):
         return
-    row = user_row(message.from_user.id)
-    balance = row["balance"] if row else 0
-    text = (
+    await message.answer(
         "✅ <b>VIP KANAL</b>\n\n"
-        "1️⃣ <b>Telegram Stars</b>\n"
-        "Narxi: 399 Stars. Tayyor to‘lovli taklif havolasi orqali kirasiz.\n\n"
-        "2️⃣ <b>Referal balansi</b>\n"
-        f"Narxi: {VIP_PRICE_UZS:,} so‘m.\n"
-        f"Balansingiz: {balance:,} so‘m."
+        "Obuna narxi: <b>399 Telegram Stars</b>.\n"
+        "To‘lov tasdiqlangach, umumiy VIP kanal havolasi yuboriladi.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⭐ 399 Stars orqali sotib olish",
+                                  callback_data="buy_vip_stars")]
+        ]),
     )
-    buttons = [
-        [InlineKeyboardButton(text="⭐ 399 Stars orqali kirish", url=STARS_INVITE_URL)],
-    ]
-    if balance >= VIP_PRICE_UZS:
-        buttons.append([InlineKeyboardButton(text="💰 60 000 so‘mga VIP olish",
-                                             callback_data="buy_vip_balance")])
-    else:
-        buttons.append([InlineKeyboardButton(
-            text=f"🔒 Yana {VIP_PRICE_UZS - balance:,} so‘m yig‘ish kerak",
-            callback_data="balance_short",
-        )])
-    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
-async def buy_vip_balance(call: CallbackQuery, bot: Bot):
+async def send_stars_invoice(call: CallbackQuery, bot: Bot):
     if not await is_subscribed(bot, call.from_user.id):
         await call.answer("Avval @diora_vip kanaliga obuna bo‘ling.", show_alert=True)
         return
-    if not VIP_CHANNEL_ID:
-        await call.answer("VIP_CHANNEL_ID sozlanmagan. Admin bilan bog‘laning.", show_alert=True)
-        return
+    payload = f"vip399:{call.from_user.id}:{int(now().timestamp())}"
     try:
-        invite = await bot.create_chat_invite_link(
-            chat_id=VIP_CHANNEL_ID,
-            member_limit=1,
-            expire_date=int((now() + timedelta(hours=1)).timestamp()),
+        await bot.send_invoice(
+            chat_id=call.from_user.id,
+            title="VIP kanal obunasi",
+            description="VIP kanalga kirish uchun bir martalik to‘lov",
+            payload=payload,
+            currency="XTR",
+            prices=[LabeledPrice(label="VIP kanal obunasi", amount=399)],
+            provider_token="",
         )
+        await call.answer()
     except Exception:
-        log.exception("Could not create VIP invite")
-        await call.answer("VIP havolasini yaratib bo‘lmadi. Admin bilan bog‘laning.", show_alert=True)
-        return
+        log.exception("Could not send Stars invoice to user %s", call.from_user.id)
+        await call.answer("To‘lov oynasini ochib bo‘lmadi. Keyinroq urinib ko‘ring.",
+                          show_alert=True)
 
+
+async def pre_checkout(pre_checkout_query: PreCheckoutQuery):
+    expected_prefix = f"vip399:{pre_checkout_query.from_user.id}:"
+    if (pre_checkout_query.currency != "XTR"
+            or pre_checkout_query.total_amount != 399
+            or not (pre_checkout_query.invoice_payload or "").startswith(expected_prefix)):
+        await pre_checkout_query.answer(
+            ok=False, error_message="To‘lov ma’lumotlari noto‘g‘ri. Qayta urinib ko‘ring."
+        )
+        return
+    await pre_checkout_query.answer(ok=True)
+
+
+async def successful_stars_payment(message: Message, bot: Bot):
+    payment = message.successful_payment
+    if not payment or payment.currency != "XTR" or payment.total_amount != 399:
+        return
+    expected_prefix = f"vip399:{message.from_user.id}:"
+    if not (payment.invoice_payload or "").startswith(expected_prefix):
+        log.error("Unexpected Stars invoice payload for user %s", message.from_user.id)
+        return
     with db() as c:
-        row = c.execute("SELECT balance FROM users WHERE user_id=?", (call.from_user.id,)).fetchone()
-        if not row or row["balance"] < VIP_PRICE_UZS:
-            await call.answer("Balans yetarli emas.", show_alert=True)
+        try:
+            c.execute(
+                "INSERT INTO stars_payments(telegram_charge_id,user_id,amount,payload,created_at) VALUES(?,?,?,?,?)",
+                (payment.telegram_payment_charge_id, message.from_user.id,
+                 payment.total_amount, payment.invoice_payload, now().isoformat()),
+            )
+        except sqlite3.IntegrityError:
+            log.info("Duplicate Stars payment ignored: %s", payment.telegram_payment_charge_id)
             return
-        c.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
-                  (VIP_PRICE_UZS, call.from_user.id))
-        c.execute("INSERT INTO transactions(user_id,amount,reason,created_at) VALUES(?,?,?,?)",
-                  (call.from_user.id, -VIP_PRICE_UZS, "VIP kanal xaridi", now().isoformat()))
-    await call.message.answer(
-        "✅ To‘lov muvaffaqiyatli! VIP kanalga kirish havolangiz (1 marta ishlaydi):\n"
-        f"{invite.invite_link}"
+
+    user = message.from_user
+    username = f"@{user.username}" if user.username else "username yo‘q"
+    await message.answer(
+        "🎉 <b>To‘lov muvaffaqiyatli!</b>\n"
+        "VIP kanal havolasi: " + UZS_VIP_INVITE_URL
     )
-    await call.answer("VIP faollashtirildi")
+    if ADMIN_ID:
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                "🛒 <b>Yangi VIP xaridi (Telegram Stars)</b>\n"
+                f"Ism: {user.full_name}\n"
+                f"Username: {username}\n"
+                f"Telegram ID: <code>{user.id}</code>\n"
+                "To‘lov: 399 Stars",
+            )
+        except Exception:
+            log.exception("Could not notify admin about Stars purchase")
 
 
 async def balance(message: Message, bot: Bot):
@@ -312,9 +345,12 @@ async def statistics(message: Message, bot: Bot):
 async def help_menu(message: Message, bot: Bot):
     if not await require_subscription(message, bot):
         return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✉️ Admin bilan bog‘lanish", url=f"https://t.me/{HELP_USERNAME}")]
+    ])
     await message.answer(
-        f"ℹ️ Yordam uchun admin bilan bog‘laning: @{HELP_USERNAME}\n"
-        f"https://t.me/{HELP_USERNAME}"
+        f"ℹ️ Yordam kerakmi? Admin bilan bog‘laning: @{HELP_USERNAME}",
+        reply_markup=kb,
     )
 
 
@@ -461,19 +497,23 @@ def main():
     async def on_check_subscription(call: CallbackQuery):
         await check_subscription_callback(call, bot)
 
-    async def on_buy_vip_balance(call: CallbackQuery):
-        await buy_vip_balance(call, bot)
+    async def on_buy_vip_stars(call: CallbackQuery):
+        await send_stars_invoice(call, bot)
 
-    async def on_balance_short(call: CallbackQuery):
-        await call.answer("Balans yetarli emas. Referal havolangizni ulashing.")
+    async def on_pre_checkout(query: PreCheckoutQuery):
+        await pre_checkout(query)
+
+    async def on_successful_payment(message: Message):
+        await successful_stars_payment(message, bot)
 
     async def on_text_message(message: Message):
         await handle_text_message(message, bot)
 
     dp.message.register(start, CommandStart())
     dp.callback_query.register(on_check_subscription, F.data == "check_subscription")
-    dp.callback_query.register(on_buy_vip_balance, F.data == "buy_vip_balance")
-    dp.callback_query.register(on_balance_short, F.data == "balance_short")
+    dp.callback_query.register(on_buy_vip_stars, F.data == "buy_vip_stars")
+    dp.pre_checkout_query.register(on_pre_checkout)
+    dp.message.register(on_successful_payment, F.successful_payment)
     dp.callback_query.register(admin_callback, F.data.in_({"admin_stats", "admin_broadcast"}))
 
     # One central router handles all reply-keyboard text and broadcast media.
