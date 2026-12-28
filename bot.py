@@ -17,7 +17,11 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 
 # ---------------- Configuration ----------------
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
+# Supports either the new ADMIN_ID variable or legacy ADMIN_IDS (first ID only).
+_admin_value = os.getenv("ADMIN_ID", "").strip()
+if not _admin_value:
+    _admin_value = os.getenv("ADMIN_IDS", "").split(",")[0].strip()
+ADMIN_ID = int(_admin_value) if _admin_value.isdigit() else 0
 REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@diora_vip").strip()
 VIP_CHANNEL_ID = os.getenv("VIP_CHANNEL_ID", "").strip()
 DB_PATH = os.getenv("DB_PATH", "simple_vip_bot.sqlite3")
@@ -92,7 +96,7 @@ def main_keyboard(user_id=None):
         [KeyboardButton(text="📊 Statistika"), KeyboardButton(text="ℹ️ Yordam")],
     ]
     if user_id == ADMIN_ID and ADMIN_ID != 0:
-        rows.append([KeyboardButton(text="🛠 Admin panel")])
+        rows.append([KeyboardButton(text="🛠 ADMIN PANEL")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -386,6 +390,11 @@ def main():
     if not WEBHOOK_BASE:
         raise RuntimeError("WEBHOOK_URL yoki RENDER_EXTERNAL_URL sozlanmagan")
     init_db()
+    log.info("Admin configured: %s", bool(ADMIN_ID))
+    if ADMIN_ID:
+        log.info("Admin Telegram ID loaded: %s", ADMIN_ID)
+    else:
+        log.warning("ADMIN_ID/ADMIN_IDS is empty or invalid; admin panel will be hidden")
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
 
@@ -405,7 +414,7 @@ def main():
     dp.message.register(lambda m: balance(m, bot), F.text == "💰 Mening balansim")
     dp.message.register(lambda m: statistics(m, bot), F.text == "📊 Statistika")
     dp.message.register(lambda m: help_menu(m, bot), F.text == "ℹ️ Yordam")
-    dp.message.register(admin_panel, F.text.in_({"/admin", "🛠 Admin panel"}))
+    dp.message.register(admin_panel, F.text.in_({"/admin", "🛠 Admin panel", "🛠 ADMIN PANEL"}))
     dp.message.register(lambda m: admin_message(m, bot), F.from_user.id == ADMIN_ID, F.text)
     dp.message.register(lambda m: admin_message(m, bot), F.from_user.id == ADMIN_ID)
 
