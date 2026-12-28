@@ -214,7 +214,20 @@ async def expiry(bot):
 async def main():
  if not TOKEN:raise RuntimeError('BOT_TOKEN Environment Variable kiritilmagan')
  init();bot=Bot(TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML));dp=Dispatcher()
- dp.startup.register(lambda:asyncio.create_task(expiry(bot)));dp.startup.register(lambda:asyncio.create_task(weekly_worker(bot)))
+ background_tasks=set()
+ async def on_startup():
+  # Startup handler executes inside aiogram's running event loop.
+  for worker in (expiry(bot), weekly_worker(bot)):
+   task=asyncio.create_task(worker)
+   background_tasks.add(task)
+   task.add_done_callback(background_tasks.discard)
+ async def on_shutdown():
+  for task in tuple(background_tasks):
+   task.cancel()
+  if background_tasks:
+   await asyncio.gather(*background_tasks, return_exceptions=True)
+ dp.startup.register(on_startup)
+ dp.shutdown.register(on_shutdown)
  dp.message.register(start,CommandStart());dp.callback_query.register(lambda q:check_subscription(q,bot),F.data=='check')
  dp.callback_query.register(task_start,F.data.startswith('task:'));dp.callback_query.register(review,F.data.startswith(('approve:','reject:')))
  dp.pre_checkout_query.register(checkout);dp.message.register(paid,F.successful_payment)
