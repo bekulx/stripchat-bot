@@ -1,6 +1,7 @@
 import asyncio, logging, os, random, sqlite3
 from datetime import datetime, timedelta, timezone
 from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
@@ -34,7 +35,12 @@ def init():
  CREATE TABLE IF NOT EXISTS submissions(task_id INTEGER,user_id INTEGER,proof TEXT,status TEXT DEFAULT 'pending',PRIMARY KEY(task_id,user_id));
  CREATE TABLE IF NOT EXISTS admin_log(id INTEGER PRIMARY KEY,admin INTEGER,user_id INTEGER,delta INTEGER,before INTEGER,after INTEGER,reason TEXT,at TEXT);
  CREATE TABLE IF NOT EXISTS weekly(week TEXT PRIMARY KEY,user_id INTEGER,amount INTEGER);
- CREATE TABLE IF NOT EXISTS payments(charge TEXT PRIMARY KEY,user_id INTEGER,stars INTEGER,expires TEXT);''')
+ CREATE TABLE IF NOT EXISTS payments(charge TEXT PRIMARY KEY,user_id INTEGER,stars INTEGER,expires TEXT);
+ CREATE TABLE IF NOT EXISTS admin_state(admin_id INTEGER PRIMARY KEY,action TEXT);
+ CREATE TABLE IF NOT EXISTS blocked_users(user_id INTEGER PRIMARY KEY,admin_id INTEGER,reason TEXT,at TEXT);''')
+ with db() as c:
+  cols={r['name'] for r in c.execute('PRAGMA table_info(users)').fetchall()}
+  if 'is_blocked' not in cols:c.execute('ALTER TABLE users ADD COLUMN is_blocked INTEGER DEFAULT 0')
 def user(uid):
  with db() as c:return c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
 def award(uid,n,kind,note=''):
@@ -42,8 +48,10 @@ def award(uid,n,kind,note=''):
   c.execute('UPDATE users SET balance=balance+? WHERE id=?',(n,uid)); c.execute('INSERT INTO rewards(user_id,amount,kind,note,at) VALUES(?,?,?,?,?)',(uid,n,kind,note,ts()))
 def choose(items): return random.choices([x[0] for x in items],weights=[x[1] for x in items])[0]
 def level(n): return [x for x in LEVELS if n>=x[1]][-1]
-def keyboard():
- return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='👤 Profil'),KeyboardButton(text='💰 Balans')],[KeyboardButton(text='🎁 Kunlik bonus'),KeyboardButton(text='🎡 Omad g‘ildiragi')],[KeyboardButton(text='🎁 Sirli quti'),KeyboardButton(text='📋 Vazifalar')],[KeyboardButton(text='🏆 Haftalik TOP'),KeyboardButton(text='🌟 Umumiy TOP')],[KeyboardButton(text='⭐ VIP obuna'),KeyboardButton(text='📊 Statistika')],[KeyboardButton(text='🔗 Referal havola'),KeyboardButton(text='ℹ️ Yordam')]],resize_keyboard=True)
+def keyboard(uid=None):
+ rows=[[KeyboardButton(text='👤 Profil'),KeyboardButton(text='💰 Balans')],[KeyboardButton(text='🎁 Kunlik bonus'),KeyboardButton(text='🎡 Omad g‘ildiragi')],[KeyboardButton(text='🎁 Sirli quti'),KeyboardButton(text='📋 Vazifalar')],[KeyboardButton(text='🏆 Haftalik TOP'),KeyboardButton(text='🌟 Umumiy TOP')],[KeyboardButton(text='⭐ VIP obuna'),KeyboardButton(text='📊 Statistika')],[KeyboardButton(text='🔗 Referal havola'),KeyboardButton(text='ℹ️ Yordam')]]
+ if uid in ADMINS: rows.append([KeyboardButton(text='🛠 ADMIN PANEL')])
+ return ReplyKeyboardMarkup(keyboard=rows,resize_keyboard=True)
 async def is_member(bot,uid):
  if not REQ_CHANNEL:return True
  try:return (await bot.get_chat_member(REQ_CHANNEL,uid)).status in ('member','administrator','creator')
@@ -73,6 +81,7 @@ async def verify_ref(bot,uid):
   try:await bot.send_message(target,'🎉 Referal mukofoti: +1 000 so‘m')
   except Exception:pass
 async def start(m:Message,bot:Bot):
+ if user(m.from_user.id) and user(m.from_user.id)['is_blocked']:return await m.answer('⛔ Botdan foydalanishingiz admin tomonidan cheklangan.')
  ref=None
  if len(m.text.split())>1 and m.text.split()[1].startswith('ref_'):
   try:ref=int(m.text.split()[1][4:])
@@ -82,14 +91,14 @@ async def start(m:Message,bot:Bot):
   if not c.execute('SELECT 1 FROM users WHERE id=?',(m.from_user.id,)).fetchone():
    if ref and not c.execute('SELECT 1 FROM users WHERE id=?',(ref,)).fetchone():ref=None
    c.execute('INSERT INTO users(id,username,name,referrer) VALUES(?,?,?,?)',(m.from_user.id,m.from_user.username,m.from_user.first_name,ref))
- if await is_member(bot,m.from_user.id):await verify_ref(bot,m.from_user.id);await m.answer('Xush kelibsiz!',reply_markup=keyboard())
+ if await is_member(bot,m.from_user.id):await verify_ref(bot,m.from_user.id);await m.answer('Xush kelibsiz!',reply_markup=keyboard(m.from_user.id))
  else:
   kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='📢 Kanalga obuna bo‘lish',url=('https://t.me/'+REQ_CHANNEL.lstrip('@')) if REQ_CHANNEL.startswith('@') else 'https://t.me/')],[InlineKeyboardButton(text='✅ Obunani tekshirish',callback_data='check')]])
   await m.answer('Avval majburiy kanalga obuna bo‘ling.',reply_markup=kb)
 
 async def check_subscription(q:CallbackQuery,bot:Bot):
  if await is_member(bot,q.from_user.id):
-  await verify_ref(bot,q.from_user.id); await q.message.answer('Obuna tasdiqlandi!',reply_markup=keyboard()); await q.answer('Tasdiqlandi')
+  await verify_ref(bot,q.from_user.id); await q.message.answer('Obuna tasdiqlandi!',reply_markup=keyboard(q.from_user.id)); await q.answer('Tasdiqlandi')
  else: await q.answer('Hali kanalga obuna bo‘lmagansiz.',show_alert=True)
 async def weekly_award(bot):
  key=now().strftime('%G-W%V'); monday=(now().date()-timedelta(days=now().weekday())).isoformat()
@@ -203,8 +212,122 @@ async def paid(m,bot):
  try:
   link=await bot.create_chat_invite_link(VIP_CHANNEL,member_limit=1,expire_date=int((now()+timedelta(hours=1)).timestamp()));await m.answer('To‘lov qabul qilindi! VIP havola: '+link.invite_link)
  except Exception:await m.answer('To‘lov qabul qilindi, lekin havola yaratilmadi. Admin bilan bog‘laning.')
+def admin_kb():
+ return InlineKeyboardMarkup(inline_keyboard=[
+  [InlineKeyboardButton(text='📊 Umumiy statistika',callback_data='ap:stats'),InlineKeyboardButton(text='👥 Foydalanuvchilar',callback_data='ap:users')],
+  [InlineKeyboardButton(text='🔎 ID bo‘yicha qidirish',callback_data='ap:find'),InlineKeyboardButton(text='💰 Balans boshqaruvi',callback_data='ap:balance')],
+  [InlineKeyboardButton(text='🚫 Bloklash / ochish',callback_data='ap:block'),InlineKeyboardButton(text='📋 Vazifalar',callback_data='ap:tasks')],
+  [InlineKeyboardButton(text='🕵️ Kutilayotgan dalillar',callback_data='ap:pending'),InlineKeyboardButton(text='⭐ VIP nazorati',callback_data='ap:vip')],
+  [InlineKeyboardButton(text='🏆 TOP reyting',callback_data='ap:top'),InlineKeyboardButton(text='🧾 Admin amallari',callback_data='ap:logs')],
+  [InlineKeyboardButton(text='📢 Xabar yuborish',callback_data='ap:broadcast')],
+ ])
+async def admin_panel(m):
+ if m.from_user.id not in ADMINS:return
+ await m.answer('🛠 <b>ADMIN PANEL</b>\nKerakli bo‘limni tanlang:',reply_markup=admin_kb())
+async def admin_state_set(q,action):
+ with db() as c:c.execute('INSERT OR REPLACE INTO admin_state VALUES(?,?)',(q.from_user.id,action))
+ await q.message.answer('Kerakli ma’lumotni yuboring. Bekor qilish: /canceladmin')
+async def admin_callback(q,bot):
+ if q.from_user.id not in ADMINS:return await q.answer('Ruxsat yo‘q',show_alert=True)
+ key=q.data.split(':',1)[1]
+ if key=='stats':
+  with db() as c:
+   users=c.execute('SELECT COUNT(*) n FROM users').fetchone()['n']; bal=c.execute('SELECT COALESCE(SUM(balance),0) n FROM users').fetchone()['n']; refs=c.execute('SELECT COUNT(*) n FROM referrals').fetchone()['n']; tasks_n=c.execute('SELECT COUNT(*) n FROM tasks WHERE active=1').fetchone()['n']; vip_n=c.execute("SELECT COUNT(*) n FROM users WHERE vip='active'").fetchone()['n']; pend=c.execute("SELECT COUNT(*) n FROM submissions WHERE status='pending'").fetchone()['n']
+  await q.message.answer(f'📊 <b>Statistika</b>\nFoydalanuvchilar: {users}\nJami balans: {bal:,} so‘m\nTasdiqlangan referallar: {refs}\nFaol vazifalar: {tasks_n}\nFaol VIP: {vip_n}\nKutilayotgan dalillar: {pend}')
+ elif key in ('find','balance','block','broadcast'):
+  prompts={'find':'Foydalanuvchi Telegram ID sini yuboring:','balance':'Format: ID +5000 sabab yoki ID -2000 sabab','block':'Format: ID sabab (bloklash) yoki ID unblock (blokdan chiqarish)','broadcast':'Barcha foydalanuvchilarga yuboriladigan xabar matnini yuboring:'}
+  await admin_state_set(q,key);await q.message.answer(prompts[key])
+ elif key=='users':
+  with db() as c: rows=c.execute('SELECT id,name,username,balance,refs,is_blocked FROM users ORDER BY id DESC LIMIT 15').fetchall()
+  await q.message.answer('👥 <b>Oxirgi 15 foydalanuvchi</b>\n'+'\n'.join(f"{r['id']} | {r['name'] or '-'} | @{r['username'] or '-'} | {r['balance']:,} so‘m | refs:{r['refs']} | {'🚫' if r['is_blocked'] else '✅'}" for r in rows))
+ elif key=='tasks':
+  with db() as c: rows=c.execute('SELECT id,title,reward,active FROM tasks ORDER BY id DESC LIMIT 20').fetchall()
+  await q.message.answer('📋 Vazifalar:\n'+('\n'.join(f"#{r['id']} {r['title']} — {r['reward']} so‘m — {'faol' if r['active'] else 'o‘chiq'}" for r in rows) or 'Vazifa yo‘q.')+'\nYangi vazifa: /addtask Sarlavha | Tavsif | 1000\nO‘chirish: /deltask ID')
+ elif key=='pending':
+  with db() as c: rows=c.execute("SELECT task_id,user_id,proof FROM submissions WHERE status='pending' ORDER BY rowid DESC LIMIT 20").fetchall()
+  await q.message.answer('🕵️ Kutilayotgan dalillar:\n'+('\n'.join(f"Vazifa #{r['task_id']} | User {r['user_id']} | {r['proof'][:90]}" for r in rows) or 'Kutilayotgan dalil yo‘q.'))
+ elif key=='vip':
+  with db() as c: rows=c.execute("SELECT id,name,vip,vip_until,grace FROM users WHERE vip!='inactive' ORDER BY vip_until DESC LIMIT 20").fetchall()
+  await q.message.answer('⭐ VIP foydalanuvchilar:\n'+('\n'.join(f"{r['id']} {r['name'] or ''} | {r['vip']} | {r['vip_until'] or '-'}" for r in rows) or 'VIP foydalanuvchi yo‘q.')+'\nBoshqarish: /vipextend ID kun yoki /vipremove ID')
+ elif key=='top':
+  with db() as c: rows=c.execute('SELECT id,name,refs,balance FROM users ORDER BY refs DESC LIMIT 10').fetchall()
+  await q.message.answer('🏆 Referal TOP-10:\n'+('\n'.join(f"{i}. {r['name'] or r['id']} — {r['refs']} ta | {r['balance']:,} so‘m" for i,r in enumerate(rows,1)) or 'Bo‘sh.'))
+ elif key=='logs':
+  with db() as c: rows=c.execute('SELECT admin,user_id,delta,before,after,reason,at FROM admin_log ORDER BY id DESC LIMIT 15').fetchall()
+  await q.message.answer('🧾 Oxirgi admin amallari:\n'+('\n'.join(f"{r['at'][:16]} | admin {r['admin']} → {r['user_id']} | {r['delta']:+,} | {r['before']}→{r['after']} | {r['reason']}" for r in rows) or 'Hali amal yo‘q.'))
+ await q.answer()
+async def admin_text(m,bot):
+ if m.from_user.id not in ADMINS:return False
+ with db() as c: state=c.execute('SELECT action FROM admin_state WHERE admin_id=?',(m.from_user.id,)).fetchone()
+ if not state:return False
+ action=state['action']; value=(m.text or '').strip()
+ if value.startswith('/canceladmin'):
+  with db() as c:c.execute('DELETE FROM admin_state WHERE admin_id=?',(m.from_user.id,))
+  await m.answer('Admin amali bekor qilindi.',reply_markup=admin_kb());return True
+ try:
+  if action=='find':
+   uid=int(value)
+   with db() as c:u=c.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone()
+   if not u: await m.answer('Foydalanuvchi topilmadi.');return True
+   await m.answer(f"👤 {u['name'] or '-'} (@{u['username'] or '-'})\nID: {uid}\nBalans: {u['balance']:,} so‘m\nReferallar: {u['refs']}\nVIP: {u['vip']}\nVIP tugashi: {u['vip_until'] or '-'}\nHolat: {'Bloklangan' if u['is_blocked'] else 'Faol'}")
+  elif action=='balance':
+   parts=value.split(maxsplit=2);uid=int(parts[0]);delta=int(parts[1]);reason=parts[2] if len(parts)>2 else 'Admin panel'
+   with db() as c:
+    u=c.execute('SELECT balance FROM users WHERE id=?',(uid,)).fetchone()
+    if not u:await m.answer('Foydalanuvchi topilmadi.');return True
+    before=u['balance'];after=before+delta
+    if after<0:await m.answer('Balans manfiy bo‘la olmaydi.');return True
+    c.execute('UPDATE users SET balance=? WHERE id=?',(after,uid));c.execute('INSERT INTO admin_log(admin,user_id,delta,before,after,reason,at) VALUES(?,?,?,?,?,?,?)',(m.from_user.id,uid,delta,before,after,reason,ts()))
+    if delta>0:c.execute('INSERT INTO rewards(user_id,amount,kind,note,at) VALUES(?,?,?,?,?)',(uid,delta,'admin',reason,ts()))
+   await m.answer(f'✅ {uid} balans: {before:,} → {after:,} so‘m')
+   try:await bot.send_message(uid,f'Admin balansingizni {delta:+,} so‘mga o‘zgartirdi. Sabab: {reason}')
+   except Exception:pass
+  elif action=='block':
+   parts=value.split(maxsplit=2);uid=int(parts[0]);mode=parts[1].lower() if len(parts)>1 else 'block';reason=parts[2] if len(parts)>2 else 'Admin qarori'
+   with db() as c:
+    if not c.execute('SELECT 1 FROM users WHERE id=?',(uid,)).fetchone():await m.answer('Foydalanuvchi topilmadi.');return True
+    if mode in ('unblock','ochish','0'):
+     c.execute('UPDATE users SET is_blocked=0 WHERE id=?',(uid,));c.execute('DELETE FROM blocked_users WHERE user_id=?',(uid,));msg='Blokdan chiqarildi.'
+    else:
+     c.execute('UPDATE users SET is_blocked=1 WHERE id=?',(uid,));c.execute('INSERT OR REPLACE INTO blocked_users VALUES(?,?,?,?)',(uid,m.from_user.id,reason,ts()));msg='Bloklandi.'
+   await m.answer(f'✅ {uid}: {msg}')
+  elif action=='broadcast':
+   with db() as c: ids=[r['id'] for r in c.execute('SELECT id FROM users WHERE is_blocked=0').fetchall()]
+   ok=0
+   for uid in ids:
+    try:await bot.send_message(uid,value);ok+=1
+    except Exception:pass
+   await m.answer(f'📢 Xabar yuborildi: {ok}/{len(ids)}')
+  with db() as c:c.execute('DELETE FROM admin_state WHERE admin_id=?',(m.from_user.id,))
+ except Exception as e:
+  await m.answer('Format xato. Qayta yuboring yoki /canceladmin.\n'+str(e));return True
+ return True
+async def deltask(m):
+ if m.from_user.id not in ADMINS:return
+ try:tid=int(m.text.split()[1])
+ except Exception:return await m.answer('Format: /deltask ID')
+ with db() as c:c.execute('UPDATE tasks SET active=0 WHERE id=?',(tid,))
+ await m.answer('Vazifa o‘chirildi (faolsizlantirildi).')
+async def vipextend(m):
+ if m.from_user.id not in ADMINS:return
+ try:uid=int(m.text.split()[1]);days=int(m.text.split()[2])
+ except Exception:return await m.answer('Format: /vipextend ID kun')
+ with db() as c:
+  u=c.execute('SELECT vip_until FROM users WHERE id=?',(uid,)).fetchone()
+  if not u:return await m.answer('Foydalanuvchi topilmadi.')
+  old=datetime.fromisoformat(u['vip_until']) if u['vip_until'] else now();until=max(old,now())+timedelta(days=days);c.execute("UPDATE users SET vip='active',vip_until=?,grace=NULL WHERE id=?",(until.isoformat(),uid))
+ await m.answer(f'VIP {uid} uchun {days} kunga uzaytirildi.')
+async def vipremove(m,bot):
+ if m.from_user.id not in ADMINS:return
+ try:uid=int(m.text.split()[1])
+ except Exception:return await m.answer('Format: /vipremove ID')
+ with db() as c:c.execute("UPDATE users SET vip='expired',vip_until=NULL,grace=NULL WHERE id=?",(uid,))
+ try:await bot.ban_chat_member(VIP_CHANNEL,uid);await bot.unban_chat_member(VIP_CHANNEL,uid,only_if_banned=True)
+ except Exception:pass
+ await m.answer('VIP holati bekor qilindi.')
+
 async def admin(m):
- if m.from_user.id in ADMINS:await m.answer('Buyruqlar: /balance USER_ID +1000 sabab\n/addtask Sarlavha | Tavsif | 1000\n/report')
+ if m.from_user.id in ADMINS:await m.answer('🛠 ADMIN PANEL',reply_markup=admin_kb())
 async def adjust(m):
  if m.from_user.id not in ADMINS:return
  try:_,uid,delta,*reason=m.text.split();uid=int(uid);delta=int(delta);reason=' '.join(reason) or 'Admin'
@@ -246,7 +369,7 @@ async def expiry(bot):
   await asyncio.sleep(300)
 async def cancel_user_flow(m):
  with db() as c:c.execute('DELETE FROM pending WHERE user_id=?',(m.from_user.id,))
- await m.answer('Joriy amal bekor qilindi.',reply_markup=keyboard())
+ await m.answer('Joriy amal bekor qilindi.',reply_markup=keyboard(m.from_user.id))
 
 async def spin_button(m): await game(m,'spin')
 async def box_button(m): await game(m,'box')
@@ -257,10 +380,26 @@ async def vip_button(m,bot): await vip(m,bot)
 async def help_button(m):
  await m.answer('Yordam: kerakli bo‘limni menyudan tanlang.\nVazifa dalilini yuborishni bekor qilish: /cancel\nMuammo bo‘lsa admin bilan bog‘laning.')
 
+
+class BlockedUserMiddleware(BaseMiddleware):
+ async def __call__(self, handler, event, data):
+  uid=getattr(getattr(event,'from_user',None),'id',None)
+  if uid and uid not in ADMINS:
+   u=user(uid)
+   if u and u['is_blocked']:
+    try:
+     if isinstance(event,CallbackQuery): await event.answer('⛔ Botdan foydalanishingiz cheklangan.',show_alert=True)
+     else: await event.answer('⛔ Botdan foydalanishingiz admin tomonidan cheklangan.')
+    except Exception: pass
+    return None
+  return await handler(event,data)
+
 def main():
  if not TOKEN:raise RuntimeError('BOT_TOKEN Environment Variable kiritilmagan')
  if not WEBHOOK_BASE:raise RuntimeError('WEBHOOK_URL yoki Render tomonidan beriladigan RENDER_EXTERNAL_URL kerak')
  init();bot=Bot(TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML));dp=Dispatcher()
+ dp.message.outer_middleware(BlockedUserMiddleware())
+ dp.callback_query.outer_middleware(BlockedUserMiddleware())
  background_tasks=set()
  async def on_startup():
   # This handler runs inside aiohttp/aiogram's active event loop.
@@ -279,11 +418,20 @@ def main():
  dp.shutdown.register(on_shutdown)
  dp.message.register(start,CommandStart())
  dp.message.register(cancel_user_flow,Command('cancel'))
- dp.callback_query.register(lambda q:check_subscription(q,bot),F.data=='check')
+ async def cancel_admin(m):
+  if m.from_user.id in ADMINS:
+   with db() as c:c.execute('DELETE FROM admin_state WHERE admin_id=?',(m.from_user.id,))
+   await m.answer('Admin amali bekor qilindi.',reply_markup=admin_kb())
+ dp.message.register(cancel_admin,Command('canceladmin'))
+ async def check_cb(q): await check_subscription(q,bot)
+ dp.callback_query.register(check_cb,F.data=='check')
+ dp.callback_query.register(lambda q:admin_callback(q,bot),F.data.startswith('ap:'))
  dp.callback_query.register(task_start,F.data.startswith('task:'))
  dp.callback_query.register(review,F.data.startswith(('approve:','reject:')))
  dp.pre_checkout_query.register(checkout);dp.message.register(paid,F.successful_payment)
  dp.message.register(admin,Command('admin'));dp.message.register(adjust,Command('balance'));dp.message.register(addtask,Command('addtask'));dp.message.register(report,Command('report'))
+ dp.message.register(deltask,Command('deltask'));dp.message.register(vipextend,Command('vipextend'));dp.message.register(lambda m:vipremove(m,bot),Command('vipremove'))
+ dp.message.register(admin_panel,F.text=='🛠 ADMIN PANEL')
  dp.message.register(profile,F.text=='👤 Profil')
  dp.message.register(balance,F.text=='💰 Balans')
  dp.message.register(daily,F.text=='🎁 Kunlik bonus')
@@ -297,6 +445,7 @@ def main():
  dp.message.register(vip_button,F.text=='⭐ VIP obuna')
  dp.message.register(help_button,F.text=='ℹ️ Yordam')
  # Kutayotgan vazifa dalili: matn ham, media ham qabul qilinadi.
+ dp.message.register(lambda m:admin_text(m,bot),F.text & F.from_user.id.in_(ADMINS))
  dp.message.register(lambda m:proof(m,bot),F.text | F.photo | F.video | F.document)
  async def unknown_callback(q): await q.answer('Bu tugma eskirgan yoki mavjud emas. Menyudan qayta tanlang.',show_alert=True)
  dp.callback_query.register(unknown_callback)
