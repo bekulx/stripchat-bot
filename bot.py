@@ -5,10 +5,18 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, CallbackQuery, LabeledPrice, PreCheckoutQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
 
 TOKEN=os.getenv('BOT_TOKEN','').strip(); ADMINS={int(x) for x in os.getenv('ADMIN_IDS','').split(',') if x.strip().isdigit()}
 REQ_CHANNEL=os.getenv('REQUIRED_CHANNEL_ID','').strip(); VIP_CHANNEL=os.getenv('VIP_CHANNEL_ID','').strip(); VIP_STARS=int(os.getenv('VIP_PRICE_STARS','0'))
 DB=os.getenv('DB_PATH','bot.sqlite3'); TZ=timezone(timedelta(hours=5)); REF=1000
+HOST=os.getenv('HOST','0.0.0.0').strip()
+PORT=int(os.getenv('PORT','10000'))
+WEBHOOK_PATH=os.getenv('WEBHOOK_PATH','/webhook/bot').strip() or '/webhook/bot'
+if not WEBHOOK_PATH.startswith('/'): WEBHOOK_PATH='/'+WEBHOOK_PATH
+WEBHOOK_BASE=os.getenv('WEBHOOK_URL','').strip().rstrip('/') or os.getenv('RENDER_EXTERNAL_URL','').strip().rstrip('/')
+WEBHOOK_SECRET=os.getenv('WEBHOOK_SECRET_TOKEN','').strip() or None
 LEVELS=[('Bronze',0,0),('Silver',5,2000),('Gold',15,5000),('Platinum',30,10000),('Diamond',50,20000)]
 SPIN=[(500,40),(1000,25),(1500,15),(2500,10),(3500,7),(5000,3)]; BOX=[(5000,40),(7000,25),(10000,15),(15000,10),(20000,7),(30000,3)]
 logging.basicConfig(level=logging.INFO)
@@ -211,21 +219,24 @@ async def expiry(bot):
      with db() as c:c.execute("UPDATE users SET vip='expired',grace=NULL WHERE id=?",(u['id'],))
   except Exception:logging.exception('Expiry task')
   await asyncio.sleep(300)
-async def main():
+def main():
  if not TOKEN:raise RuntimeError('BOT_TOKEN Environment Variable kiritilmagan')
+ if not WEBHOOK_BASE:raise RuntimeError('WEBHOOK_URL yoki Render tomonidan beriladigan RENDER_EXTERNAL_URL kerak')
  init();bot=Bot(TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML));dp=Dispatcher()
  background_tasks=set()
  async def on_startup():
-  # Startup handler executes inside aiogram's running event loop.
+  # This handler runs inside aiohttp/aiogram's active event loop.
   for worker in (expiry(bot), weekly_worker(bot)):
    task=asyncio.create_task(worker)
    background_tasks.add(task)
    task.add_done_callback(background_tasks.discard)
+  webhook_url=WEBHOOK_BASE if WEBHOOK_BASE.endswith(WEBHOOK_PATH) else WEBHOOK_BASE+WEBHOOK_PATH
+  await bot.set_webhook(url=webhook_url, secret_token=WEBHOOK_SECRET, drop_pending_updates=False)
+  logging.info('Webhook o‘rnatildi: %s', webhook_url)
  async def on_shutdown():
-  for task in tuple(background_tasks):
-   task.cancel()
-  if background_tasks:
-   await asyncio.gather(*background_tasks, return_exceptions=True)
+  for task in tuple(background_tasks): task.cancel()
+  if background_tasks: await asyncio.gather(*background_tasks, return_exceptions=True)
+  await bot.session.close()
  dp.startup.register(on_startup)
  dp.shutdown.register(on_shutdown)
  dp.message.register(start,CommandStart());dp.callback_query.register(lambda q:check_subscription(q,bot),F.data=='check')
@@ -237,5 +248,11 @@ async def main():
  dp.message.register(tasks,F.text=='📋 Vazifalar');dp.message.register(lambda m:board(m,True),F.text=='🏆 Haftalik TOP');dp.message.register(lambda m:board(m,False),F.text=='🌟 Umumiy TOP')
  dp.message.register(lambda m:ref_link(m,bot),F.text=='🔗 Referal havola');dp.message.register(stats,F.text=='📊 Statistika');dp.message.register(lambda m:vip(m,bot),F.text=='⭐ VIP obuna')
  dp.message.register(lambda m:m.answer('Menyudan kerakli bo‘limni tanlang.'),F.text=='ℹ️ Yordam');dp.message.register(lambda m:proof(m,bot),F.text)
- await dp.start_polling(bot)
-if __name__=='__main__':asyncio.run(main())
+ app=web.Application()
+ async def health(_request): return web.Response(text='Bot is running',status=200)
+ app.router.add_get('/',health)
+ SimpleRequestHandler(dispatcher=dp,bot=bot,secret_token=WEBHOOK_SECRET).register(app,path=WEBHOOK_PATH)
+ setup_application(app,dp,bot=bot)
+ logging.info('HTTP server %s:%s da ishga tushmoqda',HOST,PORT)
+ web.run_app(app,host=HOST,port=PORT)
+if __name__=='__main__':main()
